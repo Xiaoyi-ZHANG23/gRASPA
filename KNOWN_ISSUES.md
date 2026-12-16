@@ -77,6 +77,14 @@ The exact spot carries a `//KNOWN ISSUE (see KNOWN_ISSUES.md)//` comment in
 
 ## 2. Minor observations (not bugs on this branch)
 
+- **Force-field keywords are read only up to the first `Component ` line.**
+  `read_FFParams_from_input` (`read_data.cpp`) `break`s its whole-file scan at the first line
+  containing `Component `, so `EwaldPrecision`, `CutOffVDW`, `CutOffCoulomb`, `OverlapCriteria`,
+  `ChargeMethod`, `UseLJ1264`, `CBMCBiasingMethod` appended *after* the component block are
+  silently ignored (the run keeps the default, e.g. precision 1e-6). Put these
+  keywords before the first `Component` line; tooling that patches inputs must substitute in
+  place (the `Widom*`/`ComputeWidomEnergyGrid` keywords are read by a different, whole-file
+  scanner and are not affected).
 - **`NumberOfBlocks 1` did not take effect** in a Henry-coefficient run: the run used the
   default `Nblock = 5` (`data_struct.h`), evidenced by nonzero ± error bars on the
   printed Widom averages. Parser behavior worth checking when block counts matter.

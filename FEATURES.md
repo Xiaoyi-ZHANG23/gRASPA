@@ -69,6 +69,21 @@ WidomEnergyGridRawDump   yes      # optional: one line per successful sample
 Writes `*_EnergyW.cube`, `*_BetaF.cube` (local free-energy map), `*_EwaldW.cube`, and
 optionally the raw per-sample dump. Details in [`ENERGY_GRIDS.md`](ENERGY_GRIDS.md).
 
+**One-shot generators (no MC sampling, same files):**
+
+```
+WidomEnergyGridMethod             scan       # or: stratified   (default mc = the MC path above)
+WidomEnergyGridTrials             32         # X orientations per voxel center (scan) / samples per voxel (stratified)
+WidomEnergyGridSeed               1          # replicate pair = two seeds at the same X
+WidomEnergyGridThreshold          5000       # optional, Kelvin: trials with E_total >= theta count as W=0 (default off)
+WidomEnergyGridOrientationScheme  fibonacci  # scan only: fibonacci (default) | random
+```
+
+`scan` places the `.def`'s atom 0 (use a **C-first** CO2.def) exactly at every voxel center;
+`stratified` draws X jittered positions x random orientations per voxel. All cycle counts 0; the
+grid is written at start-up. mc / scan / stratified grids are three observable classes that are
+never mixed. Example: `Examples/WidomScanGrid/`.
+
 ## 4. Field-workflow toolkit (`tools/`)
 
 CLI scripts for running density-field campaigns (each has `--help`; most have `--selftest`):
