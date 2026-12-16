@@ -67,6 +67,19 @@ def js_divergence(a, b, eps=1e-12):
     return 0.5 * kl(p, m) + 0.5 * kl(q, m)
 
 
+def kl_divergence(a, b, eps=1e-12):
+    """Symmetric KL divergence in nats (0 = identical): 0.5*(KL(p||q)+KL(q||p)),
+    fields normalised to probability distributions."""
+    p = a.ravel().astype(np.float64); q = b.ravel().astype(np.float64)
+    ps, qs = p.sum(), q.sum()
+    if ps <= 0 or qs <= 0:
+        return 0.0 if (ps <= 0 and qs <= 0) else float("inf")
+    p = p / ps + eps; p /= p.sum()
+    q = q / qs + eps; q /= q.sum()
+    kl = lambda x, y: float(np.sum(x * np.log(x / y)))
+    return 0.5 * (kl(p, q) + kl(q, p))
+
+
 def binary_tanimoto(a, b, cutoff_frac):
     ma = a > (cutoff_frac * a.max()) if a.max() > 0 else np.zeros_like(a, bool)
     mb = b > (cutoff_frac * b.max()) if b.max() > 0 else np.zeros_like(b, bool)
@@ -91,7 +104,7 @@ def compare(paths, threshold=0.75, binary_cutoff=None, quiet=False):
     pairs = []
     for (pa, a, _), (pb, b, _) in itertools.combinations(grids, 2):
         row = dict(a=pa, b=pb, tanimoto=tanimoto(a, b),
-                   js_nats=js_divergence(a, b))
+                   js_nats=js_divergence(a, b), kl=kl_divergence(a, b))
         row["js_bits"] = row["js_nats"] / np.log(2)
         if binary_cutoff is not None:
             row["binary_tanimoto"] = binary_tanimoto(a, b, binary_cutoff)
@@ -167,7 +180,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Replicate-cell field convergence (Tanimoto/JS).")
     ap.add_argument("grids", nargs="*", help="two or more .cube/.vtk grid files")
     ap.add_argument("--run-dirs", nargs="+", help="find one grid under each run dir instead")
-    ap.add_argument("--threshold", type=float, default=0.75, help="pass if worst-pair gate metric >= this")
+    ap.add_argument("--threshold", type=float, default=0.85, help="pass if worst-pair Tanimoto >= this (0.85 = production gate)")
     ap.add_argument("--binary-cutoff", type=float, default=None,
                     help="also gate on binary Jaccard at this fraction-of-max occupancy (e.g. 0.05)")
     ap.add_argument("--selftest", action="store_true")

@@ -10,6 +10,10 @@ ref_calc = ['Reference_NIST_SPCE/Box-1/', 'Reference_NIST_SPCE/Box-2/', 'Referen
 sims = []
 sims.extend(basics); sims.extend(ref_calc)
 #basics = ['NU2000-pX-LinkerRotations', 'Tail-Correction', 'CO2-MFI', 'Methane-TMMC', 'Bae-Mixture']
+# Optional subset (used by tools/sweep_compare.sh for the surgical-OFF byte-identity gate):
+#   GRASPA_FOLDERS="CO2-MFI Tail-Correction" python run_designated_folders.py
+_subset = os.environ.get("GRASPA_FOLDERS")
+if _subset: sims = _subset.split()
 for direct in sims:
   os.chdir(f"{direct}")
   os.system(f"{bin} > output.txt")
