@@ -183,7 +183,7 @@ void RunMoves(Variables& Vars, size_t box_index, int Cycle)
       //weight with Rosenbluth (heavy weight on low (attractive) energy, lower on high energy)
       SystemComponents.Moves[comp].Rosen[blockID].widom_energy += MOVES.INSERTION.energy * Rosenbluth;
       //=== Widom insertion-energy grid: record this sample (position + energy incl. Ewald) ===//
-      if(SystemComponents.ComputeWidomEnergyGrid)
+      if(SystemComponents.ComputeWidomEnergyGrid && SystemComponents.WidomEnergyGridMethod == MC) //scan|stratified never accumulate MC samples//
       {
         CBMC_Variables& IV = MOVES.INSERTION.InsertionVariables;
         double3 FirstBead = {0.0, 0.0, 0.0};
@@ -612,7 +612,7 @@ inline void MCEndOfPhaseSummary(Variables& Vars)
         WriteDensityGrid(SystemComponents[sim], HostBox, sim);
       }
       //=== Flush the Widom insertion-energy grid at the end of the production phase ===//
-      if(Vars.SimulationMode == PRODUCTION && SystemComponents[sim].ComputeWidomEnergyGrid)
+      if(Vars.SimulationMode == PRODUCTION && SystemComponents[sim].ComputeWidomEnergyGrid && !SystemComponents[sim].WidomGridWritten) //scan|stratified already wrote it (double-write impossible)//
       {
         Boxsize& HostBox = Vars.Box[sim];
         cudaMemcpy(HostBox.Cell,        Sims[sim].Box.Cell,        9 * sizeof(double), cudaMemcpyDeviceToHost);

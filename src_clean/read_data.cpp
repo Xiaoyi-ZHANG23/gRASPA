@@ -1275,6 +1275,7 @@ void read_movies_stats_print(Components& SystemComponents, size_t sim)
 {
   std::vector<std::string> termsScannedLined{};
   std::string str;
+  bool WidomGridSchemeExplicit = false; //true only when WidomEnergyGridOrientationScheme parsed successfully (drives the stratified forced-random warning below)//
   std::ifstream file("simulation.input");
 
   while (std::getline(file, str))
@@ -1498,6 +1499,81 @@ void read_movies_stats_print(Components& SystemComponents, size_t sim)
           SystemComponents.WidomEnergyGridRawDump = true;
       }
     }
+    //=== Scan-based Widom energy-grid generator keywords (refine ComputeWidomEnergyGrid; defaults leave every existing run byte-identical) ===//
+    //Collision audit done: none of the 5 keywords is a substring of any existing parsed keyword, nor the reverse; exact token[0] guards anyway.//
+    if (str.find("WidomEnergyGridMethod", 0) != std::string::npos)
+    {
+      Split_Tab_Space(termsScannedLined, str);
+      if(termsScannedLined[0] == "WidomEnergyGridMethod")
+      {
+        if(termsScannedLined.size() > 1 && caseInSensStringCompare(termsScannedLined[1], "mc"))
+          SystemComponents.WidomEnergyGridMethod = MC;
+        else if(termsScannedLined.size() > 1 && caseInSensStringCompare(termsScannedLined[1], "scan"))
+          SystemComponents.WidomEnergyGridMethod = SCAN;
+        else if(termsScannedLined.size() > 1 && caseInSensStringCompare(termsScannedLined[1], "stratified"))
+          SystemComponents.WidomEnergyGridMethod = STRATIFIED;
+        else
+          fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridMethod malformed (need mc|scan|stratified), keeping default mc\n");
+      }
+    }
+    if (str.find("WidomEnergyGridTrials", 0) != std::string::npos)
+    {
+      Split_Tab_Space(termsScannedLined, str);
+      if(termsScannedLined[0] == "WidomEnergyGridTrials")
+      {
+        int X = 0;
+        if(termsScannedLined.size() > 1 && sscanf(termsScannedLined[1].c_str(), "%d", &X) == 1 && X > 0)
+          SystemComponents.WidomEnergyGridTrials = static_cast<size_t>(X);
+        else
+          fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridTrials malformed (need 1 positive integer), keeping default %zu\n", SystemComponents.WidomEnergyGridTrials);
+      }
+    }
+    if (str.find("WidomEnergyGridThreshold", 0) != std::string::npos)
+    {
+      Split_Tab_Space(termsScannedLined, str);
+      if(termsScannedLined[0] == "WidomEnergyGridThreshold")
+      {
+        double thetaK = 0.0;
+        if(termsScannedLined.size() > 1 && sscanf(termsScannedLined[1].c_str(), "%lf", &thetaK) == 1)
+          SystemComponents.WidomEnergyGridThreshold = thetaK / 1.2027242847; //input in KELVIN -> internal energy units (energy_to_kelvin)//
+        else
+          fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridThreshold malformed (need 1 real, KELVIN), keeping default off\n");
+      }
+    }
+    if (str.find("WidomEnergyGridOrientationScheme", 0) != std::string::npos)
+    {
+      Split_Tab_Space(termsScannedLined, str);
+      if(termsScannedLined[0] == "WidomEnergyGridOrientationScheme")
+      {
+        if(termsScannedLined.size() > 1 && caseInSensStringCompare(termsScannedLined[1], "fibonacci"))
+        {
+          SystemComponents.WidomEnergyGridOrientationScheme = FIBONACCI;
+          WidomGridSchemeExplicit = true;
+        }
+        else if(termsScannedLined.size() > 1 && caseInSensStringCompare(termsScannedLined[1], "random"))
+        {
+          SystemComponents.WidomEnergyGridOrientationScheme = RANDOM_ORIENTATION;
+          WidomGridSchemeExplicit = true;
+        }
+        else
+          fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridOrientationScheme malformed (need fibonacci|random), keeping default fibonacci\n");
+      }
+    }
+    if (str.find("WidomEnergyGridSeed", 0) != std::string::npos)
+    {
+      Split_Tab_Space(termsScannedLined, str);
+      if(termsScannedLined[0] == "WidomEnergyGridSeed")
+      {
+        unsigned long long seed = 0ull;
+        if(termsScannedLined.size() > 1 && termsScannedLined[1][0] != '-' && sscanf(termsScannedLined[1].c_str(), "%llu", &seed) == 1)
+        {
+          SystemComponents.WidomEnergyGridSeed    = seed;
+          SystemComponents.WidomEnergyGridSeedSet = true;
+        }
+        else
+          fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridSeed malformed (need 1 unsigned integer), keeping default (derived from RandomSeed)\n");
+      }
+    }
   }
   //printf("Writing Movies every %zu MC step(s) or cycle(s)\n", SystemComponents.MoviesEvery);
   //printf("Printing Loadings and energies every %zu MC step(s) or cycle(s)\n", SystemComponents.PrintStatsEvery);
@@ -1528,12 +1604,59 @@ void read_movies_stats_print(Components& SystemComponents, size_t sim)
             SystemComponents.EnergyGridSpacingVDW, SystemComponents.EnergyGridSpacingCoulomb,
             GridTypeNames.empty() ? "none" : GridTypeNames.c_str());
   }
+  //Method 2 (stratified) always samples random orientations (jittered positions x seeded quaternions); a Fibonacci table would stripe //
+  //against the jitter. Normalized here, after the loop, because keyword order in simulation.input is arbitrary. Silent when the scheme //
+  //was left at its default; warns only when the user explicitly asked for fibonacci (so untouched inputs stay byte-identical).         //
+  if(SystemComponents.WidomEnergyGridMethod == STRATIFIED && SystemComponents.WidomEnergyGridOrientationScheme != RANDOM_ORIENTATION)
+  {
+    if(WidomGridSchemeExplicit)
+      fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridOrientationScheme fibonacci is not available for method stratified, forcing random\n");
+    SystemComponents.WidomEnergyGridOrientationScheme = RANDOM_ORIENTATION;
+  }
   //Widom energy-grid banner: printed ONLY when the feature is on (braces mandatory, see density-grid gotcha).//
   if(SystemComponents.ComputeWidomEnergyGrid)
   {
     fprintf(SystemComponents.OUTPUT, "Widom insertion-energy grid: yes (%d x %d x %d voxels, raw sample dump: %s)\n",
             SystemComponents.WidomEnergyGridPoints.x, SystemComponents.WidomEnergyGridPoints.y, SystemComponents.WidomEnergyGridPoints.z,
             SystemComponents.WidomEnergyGridRawDump ? "yes" : "no");
+    //Scan-generator banner: ONLY for method scan|stratified, so method-absent and method-mc runs stay byte-identical.//
+    //Braces mandatory on every if here (see the dangling-if gotcha above).                                           //
+    if(SystemComponents.WidomEnergyGridMethod != MC)
+    {
+      fprintf(SystemComponents.OUTPUT, "  Widom-grid generator: %s\n",
+              SystemComponents.WidomEnergyGridMethod == SCAN ?
+                "scan (Method 1: one-shot fixed-anchor orientation scan at voxel centers; NOT MC-sampled)" :
+                "stratified (Method 2: one-shot jittered position x random orientation per voxel; NOT MC-sampled)");
+      fprintf(SystemComponents.OUTPUT, "  Widom-grid trials X: %zu per voxel; orientation scheme: %s\n",
+              SystemComponents.WidomEnergyGridTrials,
+              SystemComponents.WidomEnergyGridOrientationScheme == FIBONACCI ?
+                "fibonacci (deterministic table + per-voxel seeded rotation)" :
+                "random (seeded uniform quaternions)");
+      if(SystemComponents.WidomEnergyGridThreshold >= 1.0e29) //OFF sentinel: >= 1e29 internal, so "absent" and an explicit huge-Kelvin input print identically (V4)//
+      {
+        fprintf(SystemComponents.OUTPUT, "  Widom-grid threshold: off (all non-wall trials kept)\n");
+      }
+      else
+      {
+        fprintf(SystemComponents.OUTPUT, "  Widom-grid threshold: %.10g K (%.10g internal); trials with E_total >= theta contribute W=0 but stay in the denominator\n",
+                SystemComponents.WidomEnergyGridThreshold * 1.2027242847, SystemComponents.WidomEnergyGridThreshold);
+      }
+      if(SystemComponents.WidomEnergyGridSeedSet)
+      {
+        fprintf(SystemComponents.OUTPUT, "  Widom-grid seed: %llu (user-set; replicate pair = two seeds)\n", SystemComponents.WidomEnergyGridSeed);
+      }
+      else
+      {
+        fprintf(SystemComponents.OUTPUT, "  Widom-grid seed: derived from RandomSeed via splitmix64 at driver startup (set WidomEnergyGridSeed to override)\n");
+      }
+    }
+  }
+  //Guard: WidomEnergyGridMethod refines ComputeWidomEnergyGrid; without the master switch no grid is made at all.//
+  //Prints ONLY when the new keyword was set to scan|stratified, so untouched inputs stay byte-identical.          //
+  if(!SystemComponents.ComputeWidomEnergyGrid && SystemComponents.WidomEnergyGridMethod != MC)
+  {
+    fprintf(SystemComponents.OUTPUT, "Warning: WidomEnergyGridMethod %s given but ComputeWidomEnergyGrid is OFF, no Widom energy grid will be made\n",
+            SystemComponents.WidomEnergyGridMethod == SCAN ? "scan" : "stratified");
   }
   file.close();
 }

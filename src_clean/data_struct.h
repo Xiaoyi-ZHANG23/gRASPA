@@ -35,6 +35,17 @@ enum INTERACTION_TYPES {HH = 0, HG, GG};
 
 enum RESTART_FILE_TYPES {RASPA_RESTART = 0, LAMMPS_DATA};
 
+//=== Widom energy-grid generator (WidomEnergyGridMethod keyword; fields near the WidomEnergyGrid* block in Components) ===//
+//MC = existing production Widom-sampling path (default: byte-identical to prior behavior, surgical-OFF invariant).       //
+//SCAN = Method 1, one-shot fixed-anchor orientation scan at every voxel center.                                          //
+//STRATIFIED = Method 2, one-shot jittered-position x random-orientation samples inside every voxel.                      //
+enum WIDOM_GRID_METHOD {MC = 0, SCAN, STRATIFIED};
+//Orientation scheme for the scan/stratified driver: FIBONACCI = deterministic spherical-Fibonacci table + per-voxel      //
+//seeded rotation (Method 1 default); RANDOM_ORIENTATION = seeded uniform quaternions (Method 1 validation option,        //
+//always forced for Method 2). NOT named plain "RANDOM": many functions declare local `double RANDOM` variables that      //
+//would shadow the enumerator and turn a `== RANDOM` comparison into a silent double comparison.                          //
+enum WIDOM_GRID_ORIENTATION_SCHEME {FIBONACCI = 0, RANDOM_ORIENTATION};
+
 //Zhao's note: For the stage of evaluating total energy of the system//
 enum ENERGYEVALSTAGE {INITIAL = 0, CREATEMOL, FINAL, CREATEMOL_DELTA, DELTA, CREATEMOL_DELTA_CHECK, DELTA_CHECK, DRIFT, GPU_DRIFT, AVERAGE, AVERAGE_ERR, WIDOM_AVG, WIDOM_ERR};
 
@@ -1075,6 +1086,26 @@ struct Components
   std::vector<double> WidomGridGlobalSumW;             // [comp] sum of W over ALL attempts -> cross-check vs printed Widom <W>
   std::vector<double> WidomGridGlobalSumEW;            // [comp] sum of E_total*W -> cross-check vs printed Widom adsorption energy
   std::vector<FILE*>  WidomGridRawFiles;               // [comp] lazily opened per-sample dump files
+
+  //=== Scan-based one-shot generation of the SAME Widom energy grid (WidomEnergyGridMethod scan|stratified; see enums at top of file) ===//
+  //Defaults keep every existing run byte-identical (surgical-OFF invariant): with the keyword absent or `mc`, the MC path above runs     //
+  //untouched and none of the fields below is consumed.                                                                                   //
+  int    WidomEnergyGridMethod = MC;                   // WIDOM_GRID_METHOD enum: MC (existing path) | SCAN (M1) | STRATIFIED (M2)
+  size_t WidomEnergyGridTrials = 32;                   // X [count]: orientations per voxel center (M1) / samples per voxel (M2); an independent per-box field, NOT the global NumberOfTrialOrientations
+  double WidomEnergyGridThreshold = 1e30;              // theta [internal energy units; INPUT IS KELVIN, divided by 1.2027242847 at parse]; >= 1e29 internal means OFF (default), so absent and an explicit huge-Kelvin input behave byte-identically
+  int    WidomEnergyGridOrientationScheme = FIBONACCI; // WIDOM_GRID_ORIENTATION_SCHEME enum: FIBONACCI (M1 default) | RANDOM_ORIENTATION (M1 validation option; always forced for M2)
+  unsigned long long WidomEnergyGridSeed = 0;          // [dimensionless] keys per-voxel rotations (M1-fibonacci) / counter RNG (otherwise); replicate pair = two seeds
+  std::vector<size_t> WidomGridAboveThreshold;         // [comp] scan/stratified only: trials censored by the threshold (E_t >= theta; W = 0, kept in the denominator) -> cross-check line + sidecar; stays 0 under mc
+  bool   WidomEnergyGridSeedSet = false;               // false = derive the seed from RandomSeed via a splitmix64 mix at driver startup (RandomSeed lives in RandomNumber, not visible to read_movies_stats_print)
+  std::vector<int> WidomGridSchemeUsed;                // [comp] scan/stratified only: orientation scheme ACTUALLY used per component (fibonacci is forced to random for a non-linear species) -> .grid header; the global field above is never mutated by the driver. Sized by Allocate_WidomGridArrays, no effect under mc
+  bool   WidomGridWritten = false;                     // set by the scan/stratified driver after it calls WriteWidomEnergyGrid, so the MC phase-end write is skipped (double-write impossible by construction)
+  //Per-voxel error map (scan/stratified ONLY): second moment of W over EXACTLY the trials that enter WidomGridSumW (wall and threshold-   //
+  //censored trials contribute W=0 and sit in the denominator count=X). Stored SCALED by the voxel's largest kept W so that neither W^2   //
+  //(underflows below W~1e-154, i.e. betaF > 354) nor its sum can under/overflow: SumW2Scaled = sum_t (W_t/MaxW)^2 in [1, X], MaxW = max_t W_t.//
+  //-> standard error of betaF (_BetaFSE.cube, sidecar se_rms_support_K; formula in write_data.h WidomGrid_BetaFSE_K). Both allocated by      //
+  //Allocate_WidomGridArrays ONLY when WidomEnergyGridMethod != MC; empty under mc, so mc output (and the mc file set) stays byte-identical.  //
+  std::vector<std::vector<double>> WidomGridSumW2Scaled; // [comp][voxel] sum over kept trials of (W/MaxW)^2 [dimensionless]
+  std::vector<std::vector<double>> WidomGridMaxW;        // [comp][voxel] largest kept W (0 when no kept trial has W > 0)
 
   std::vector<double>Compressibility;            //Compressibility for each component, calculated when PR-EOS is used//
   std::vector<double>AmountOfExcessMolecules;    //For excess loading//

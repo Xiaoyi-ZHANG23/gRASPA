@@ -7,6 +7,10 @@
 #include <omp.h>
 
 #include "DNN_HostGuest_Energy_Functions.h"
+//Widom energy-grid accumulators/writer + the shared voxel-center helper, for the one-shot scan generator at the end//
+//of this file. Order-sensitive: write_data.h relies on the includer for Components/Boxsize (they arrive via         //
+//VDW_Coulomb.cuh above), so it must stay at the END of the include block. All its functions are static inline.      //
+#include "write_data.h"
 
 inline void checkCUDAErrorVDW(const char *msg)
 {
@@ -2195,4 +2199,1292 @@ void Compute_EnergyGrid(Variables& Vars, size_t systemId)
     fprintf(OUT, "EnergyGrid: system has no charges (noCharges), skipping the Coulomb (Ewald) grid\n");
   }
   fprintf(OUT, "=============== END OF FRAMEWORK ENERGY GRID (RASPA2 MakeGrid parity) ==============\n\n");
+}
+
+//################################################################################################//
+//  Scan-based ONE-SHOT Widom energy-grid generator  (WidomEnergyGridMethod scan | stratified)    //
+//                                                                                                //
+//  Produces the SAME Widom insertion-energy grid as the production MC path (same accumulators,   //
+//  same unchanged WriteWidomEnergyGrid, same directory / 9-column .grid / 3 .cube format) but    //
+//  without Monte-Carlo sampling. Hooked at the Compute_EnergyGrid site in main.cpp: framework-   //
+//  only box, FrameworkEik fresh on the device, exclusion constants computed, no adsorbate yet.   //
+//                                                                                                //
+//   Method 1 (SCAN, "orientation scan"): the anchor (site 0 of the .def, e.g. C of a C-first     //
+//     CO2.def) sits exactly at every voxel center; X orientations per point (spherical-Fibonacci  //
+//     table rotated by a per-voxel seeded quaternion, or fully random quaternions).              //
+//     Stage A: anchor VDW / real / reciprocal-cross / minR / overlap at every center, reused for  //
+//     all X orientations (linear host-cross terms only). Stage B: O-site VDW+real (B1), Fourier   //
+//     for surviving trials (B2: cross over the non-anchor sites + |dck|^2 self term over ALL      //
+//     sites INCLUDING the anchor, which is orientation-carrying and never anchor-separable).      //
+//   Method 2 (STRATIFIED): per voxel, X samples = uniform fractional jitter inside the voxel     //
+//     (full Cell map, exact binning by construction) x random orientation; all sites evaluated   //
+//     per trial (Kernel A) and Fourier for survivors (Kernel B).                                  //
+//                                                                                                //
+//  Per trial:  E_t = E_vdw + E_real + E_cross + E_self - (ExclusionIntra+ExclusionAtom) + Tail   //
+//              E_ewald_t = E_cross + E_self - Exclusion    (== MC's HGEwaldE + GGEwaldE)          //
+//              W_t = exp(-beta E_t)                                                              //
+//  Wall policy (drop-never-cap): a trial with any site pair VDW > OverlapCriteria or r^2 < 0.01  //
+//  (byte-for-byte the Calculate_Multiple_Trial_Energy_VDWReal rule) is a WALL: W = 0, stays in   //
+//  the denominator X, excluded from Fourier and from minE, FailedSamples++.                       //
+//  Threshold (theta, Kelvin at input): E_t >= theta => W = 0, in the denominator, tallied in      //
+//  WidomGridAboveThreshold. Counts[v] += X whenever the voxel has >= 1 NON-WALL trial (censored  //
+//  included); count = 0 is reserved for true walls. minE = min over all non-wall trials, EXACTLY  //
+//  theta-independent (see the two-pass Fourier below). Global accumulators use every attempt and //
+//  accumulate UNTHRESHOLDED W over every trial whose Fourier pass ran.                           //
+//  Fourier pre-filter (theta on): a trial is censored WITHOUT its Fourier pass only when a       //
+//  RIGOROUS lower bound on E_t is already >= theta: E_t >= E_vdw + E_real [+ anchor recip]       //
+//  - (sum|q| over the Fourier-cross sites) * PhiBound - Excl + Tail, with PhiBound = sum_k 2     //
+//  temp_k |F_k| (triangle inequality on the cross term; the |dck|^2 self term is >= 0). A second //
+//  Fourier pass then evaluates every pre-filtered trial whose bound lies below the voxel's       //
+//  exact pass-1 minimum, so minE is the true minimum over all non-wall trials. No heuristic      //
+//  margin, no measured bound: false censors are impossible by construction.                     //
+//  Determinism: counter-based splitmix64 RNG keyed on (seed, voxel, sample, slot), fixed chunk    //
+//  traversal, ordered per-voxel host accumulation => same-seed reruns are bitwise identical.      //
+//  With WidomEnergyGridMethod absent or `mc` this code is never entered (surgical-OFF).           //
+//################################################################################################//
+
+#define WIDOMSCAN_MAXSITES 8   //rigid guest sites per molecule the kernels stage in shared memory (CO2 = 3)//
+
+//---- Stateless RNG: splitmix64 (Steele/Lea/Flood 2014) ----//
+static inline __host__ __device__ unsigned long long WidomScan_splitmix64(unsigned long long x)
+{
+  x += 0x9E3779B97F4A7C15ull;
+  unsigned long long z = x;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+//Uniform double in [0,1) keyed on (seed, voxel, sample, slot): reproducible independent of batching,//
+//never touches the shared RandomNumber stream. 53 random mantissa bits.                             //
+static inline __host__ __device__ double WidomScan_Uniform(unsigned long long seed, unsigned long long voxel, unsigned long long sample, unsigned long long slot)
+{
+  unsigned long long h = WidomScan_splitmix64(seed ^ (voxel  * 0x9E3779B97F4A7C15ull));
+  h = WidomScan_splitmix64(h ^ (sample * 0xBF58476D1CE4E5B9ull));
+  h = WidomScan_splitmix64(h ^ (slot   * 0x94D049BB133111EBull));
+  return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+//---- Uniform random rotation from 3 uniforms: VERBATIM copy of Rotate_Quaternions (mc_utilities.h,   ----//
+//---- Kuffner 2004 / Shoemake mapping), which is static __device__ there and not visible in this TU. ----//
+static inline __host__ __device__ void WidomScan_RotateQuaternion(double3& Vec, double3 RANDOM)
+{
+  const double u = RANDOM.x;
+  const double v = RANDOM.y;
+  const double w = RANDOM.z;
+  const double pi=3.14159265358979323846;
+  const double q0 = sqrt(1-u) * std::sin(2*pi*v);
+  const double q1 = sqrt(1-u) * std::cos(2*pi*v);
+  const double q2 = sqrt(u)   * std::sin(2*pi*w);
+  const double q3 = sqrt(u)   * std::cos(2*pi*w);
+
+  double rot[3*3];
+  const double a01=q0*q1; const double a02=q0*q2; const double a03=q0*q3;
+  const double a11=q1*q1; const double a12=q1*q2; const double a13=q1*q3;
+  const double a22=q2*q2; const double a23=q2*q3; const double a33=q3*q3;
+
+  rot[0]=1.0-2.0*(a22+a33);
+  rot[1]=2.0*(a12-a03);
+  rot[2]=2.0*(a13+a02);
+  rot[3]=2.0*(a12+a03);
+  rot[4]=1.0-2.0*(a11+a33);
+  rot[5]=2.0*(a23-a01);
+  rot[6]=2.0*(a13-a02);
+  rot[7]=2.0*(a23+a01);
+  rot[8]=1.0-2.0*(a11+a22);
+  const double r=Vec.x*rot[0*3+0] + Vec.y*rot[0*3+1] + Vec.z*rot[0*3+2];
+  const double s=Vec.x*rot[1*3+0] + Vec.y*rot[1*3+1] + Vec.z*rot[1*3+2];
+  const double c=Vec.x*rot[2*3+0] + Vec.y*rot[2*3+1] + Vec.z*rot[2*3+2];
+  Vec={r, s, c};
+}
+
+//Everything a kernel needs to regenerate any trial (voxel, sample) deterministically. Passed by value.//
+struct WidomScanParams
+{
+  int      method;          //SCAN | STRATIFIED
+  int      scheme;          //FIBONACCI | RANDOM_ORIENTATION (STRATIFIED is always RANDOM_ORIENTATION)
+  unsigned long long seed;
+  size_t   X;               //trials per voxel
+  int      nx, ny, nz;
+  size_t   Nsites;          //rigid sites in the guest (<= WIDOMSCAN_MAXSITES)
+  size_t   firstSite;       //VDW/real trial kernel evaluates sites [firstSite, Nsites): 1 for SCAN (anchor reused from Stage A), 0 for STRATIFIED
+  size_t   crossFirstSite;  //Fourier cross term over sites [crossFirstSite, Nsites); the |dck|^2 self term ALWAYS uses all sites
+  double3* sitevec;         //[Nsites] rigid-body vectors pos[a]-pos[0] from the .def (device)
+  double*  proj;            //[Nsites] (pos[a]-pos[0]).u for linear molecules (fibonacci path) (device)
+  double*  q;               //[Nsites] site charges (device)
+  size_t*  type;            //[Nsites] pseudo-atom types (device)
+  double3* fib;             //[X] spherical-Fibonacci unit directions (device; fibonacci path only)
+};
+
+//Trial generator: anchor + rotated rigid-body site vectors for trial (voxel, sample).                     //
+//SCAN: anchor = voxel center via the FULL Cell matrix (same expression as the writer, WidomGrid_VoxelCenter);//
+//      fibonacci: dir = R(seed,voxel) * fib[sample], site_a = anchor + proj_a * dir (linear molecules);      //
+//      random: site_a = anchor + R(seed,voxel,sample) * sitevec_a.                                            //
+//STRATIFIED: anchor = Cell * ((ix+u0)/nx, (iy+u1)/ny, (iz+u2)/nz), u = uniforms (voxel,sample, slots 0-2)   //
+//      (uniform fractional jitter == uniform Cartesian jitter for any triclinic cell, constant Jacobian;      //
+//      tiles exactly the writer's [i/n,(i+1)/n) voxels); orientation R(seed,voxel,sample) from slots 3-5.    //
+static inline __host__ __device__ void WidomScan_TrialSites(const WidomScanParams& P, const double* Cell, size_t voxel, size_t sample, double3* sp)
+{
+  const int iz = (int)(voxel % (size_t)P.nz);
+  const size_t ixy = voxel / (size_t)P.nz;
+  const int iy = (int)(ixy % (size_t)P.ny);
+  const int ix = (int)(ixy / (size_t)P.ny);
+  double3 anchor;
+  if(P.method == STRATIFIED)
+  {
+    const double fx = ((double)ix + WidomScan_Uniform(P.seed, voxel, sample, 0)) / (double)P.nx;
+    const double fy = ((double)iy + WidomScan_Uniform(P.seed, voxel, sample, 1)) / (double)P.ny;
+    const double fz = ((double)iz + WidomScan_Uniform(P.seed, voxel, sample, 2)) / (double)P.nz;
+    anchor.x = Cell[0]*fx + Cell[3]*fy + Cell[6]*fz;
+    anchor.y = Cell[1]*fx + Cell[4]*fy + Cell[7]*fz;
+    anchor.z = Cell[2]*fx + Cell[5]*fy + Cell[8]*fz;
+  }
+  else
+  {
+    anchor = WidomGrid_VoxelCenter(Cell, P.nx, P.ny, P.nz, ix, iy, iz);
+  }
+  sp[0] = anchor;
+  if(P.Nsites == 1) return;
+  if(P.method == SCAN && P.scheme == FIBONACCI)
+  {
+    double3 dir = P.fib[sample];
+    const double3 R = {WidomScan_Uniform(P.seed, voxel, 0, 0), WidomScan_Uniform(P.seed, voxel, 0, 1), WidomScan_Uniform(P.seed, voxel, 0, 2)}; //per-voxel rotation//
+    WidomScan_RotateQuaternion(dir, R);
+    for(size_t a = 1; a < P.Nsites; a++) sp[a] = anchor + dir * P.proj[a];
+  }
+  else
+  {
+    const unsigned long long s0 = (P.method == STRATIFIED) ? 3ull : 0ull;
+    const double3 R = {WidomScan_Uniform(P.seed, voxel, sample, s0), WidomScan_Uniform(P.seed, voxel, sample, s0 + 1), WidomScan_Uniform(P.seed, voxel, sample, s0 + 2)};
+    for(size_t a = 1; a < P.Nsites; a++)
+    {
+      double3 v = P.sitevec[a];
+      WidomScan_RotateQuaternion(v, R);
+      sp[a] = anchor + v;
+    }
+  }
+}
+
+//Emit the sites of one trial to global memory (self-calibration staging; the device arithmetic is the//
+//same code path the trial kernels run, so the staged reference is exactly the configuration they see).//
+__global__ void WidomScan_EmitSites(WidomScanParams P, Boxsize Box, size_t voxel, size_t sample, double3* out)
+{
+  if(threadIdx.x == 0 && blockIdx.x == 0)
+  {
+    double3 sp[WIDOMSCAN_MAXSITES];
+    WidomScan_TrialSites(P, Box.Cell, voxel, sample, sp);
+    for(size_t a = 0; a < P.Nsites; a++) out[a] = sp[a];
+  }
+}
+
+//Point pass: one block per point, threads stride over framework atoms. For a probe of type `probeType`//
+//and charge `probeCharge` at each point: VDW (internal units), real-space Coulomb, min distance to any  //
+//framework atom (within CutOffVDW) and the trial-level overlap flag with EXACTLY the production rule    //
+//(VDW_Coulomb.cu Calculate_Multiple_Trial_Energy_VDWReal: VDW > OverlapCriteria or rr_dot < 0.01).     //
+//Used for Stage A (anchor at every voxel center) and the reference-configuration search. Framework    //
+//components only (NComps.y), which is the whole box at the hook.                                       //
+__global__ void WidomScan_PointPass(Boxsize Box, Atoms* System, ForceField FF, int3 NComps, size_t probeType, double probeCharge,
+                                    const double3* pts, size_t npts, double* outVDW, double* outReal, double* outMinR, int* outFlag)
+{
+  //NO static __shared__ variables next to the extern array (nvc++ placed a static flag on top of sdata[0]): the//
+  //overlap flag travels as a 4th reduction slot instead.                                                        //
+  extern __shared__ double sdata[]; //4 doubles per thread: vdw, real, minR, flag//
+  if(blockIdx.x >= npts) return;
+  const double3 pos = pts[blockIdx.x];
+  double Evdw = 0.0, Ereal = 0.0, minR = 1.0e30; bool flag = false;
+  for(size_t comp = 0; comp < (size_t)NComps.y; comp++)
+  {
+    const Atoms Component = System[comp];
+    const size_t Natom = Component.size;
+    for(size_t a = threadIdx.x; a < Natom; a += blockDim.x)
+    {
+      const double scaleA = Component.scale[a];
+      const double chargeA = Component.charge[a];
+      const double scalingCoulombA = Component.scaleCoul[a];
+      const size_t typeA = Component.Type[a];
+      double3 posvec = Component.pos[a] - pos;
+      PBC(posvec, Box.Cell, Box.InverseCell, Box.Cubic);
+      const double rr_dot = dot(posvec, posvec);
+      if(rr_dot < FF.CutOffVDW)
+      {
+        double result[2] = {0.0, 0.0};
+        const double scaling = scaleA * 1.0;
+        const size_t row = typeA*FF.size+probeType;
+        const double FFarg[5] = {FF.epsilon[row], FF.sigma[row], FF.z[row], FF.shift[row], FF.C10[row]};
+        VDW(FFarg, rr_dot, scaling, result, FF.Use1264);
+        if(result[0] > FF.OverlapCriteria){ flag = true; }
+        if(rr_dot < 0.01) { flag = true; } //DistanceCheck//
+        Evdw += result[0];
+        const double r = sqrt(rr_dot);
+        if(r < minR) minR = r;
+      }
+      if (!FF.noCharges && rr_dot < FF.CutOffCoul)
+      {
+        const double r = sqrt(rr_dot);
+        const double scalingCoul = scalingCoulombA * 1.0;
+        double resultCoul[2] = {0.0, 0.0};
+        CoulombReal(chargeA, probeCharge, r, scalingCoul, resultCoul, Box.Prefactor, Box.Alpha);
+        Ereal += resultCoul[0];
+      }
+    }
+  }
+  sdata[threadIdx.x]                  = Evdw;
+  sdata[threadIdx.x + blockDim.x]     = Ereal;
+  sdata[threadIdx.x + 2 * blockDim.x] = minR;
+  sdata[threadIdx.x + 3 * blockDim.x] = flag ? 1.0 : 0.0;
+  __syncthreads();
+  int i_red = blockDim.x / 2;
+  while(i_red != 0)
+  {
+    if(threadIdx.x < i_red)
+    {
+      sdata[threadIdx.x]                  += sdata[threadIdx.x + i_red];
+      sdata[threadIdx.x + blockDim.x]     += sdata[threadIdx.x + i_red + blockDim.x];
+      if(sdata[threadIdx.x + i_red + 2 * blockDim.x] < sdata[threadIdx.x + 2 * blockDim.x])
+        sdata[threadIdx.x + 2 * blockDim.x] = sdata[threadIdx.x + i_red + 2 * blockDim.x];
+      sdata[threadIdx.x + 3 * blockDim.x] += sdata[threadIdx.x + i_red + 3 * blockDim.x];
+    }
+    __syncthreads();
+    i_red /= 2;
+  }
+  if(threadIdx.x == 0)
+  {
+    outVDW[blockIdx.x]  = sdata[0];
+    outReal[blockIdx.x] = sdata[blockDim.x];
+    outMinR[blockIdx.x] = sdata[2 * blockDim.x];
+    outFlag[blockIdx.x] = (sdata[3 * blockDim.x] > 0.0) ? 1 : 0;
+  }
+}
+
+//Point Fourier pass: framework<->probe reciprocal cross term for a probe of charge `probeCharge` at each//
+//point (same k packing, gating, prefactors as Fourier_Ewald_Diff / EnergyGrid_Framework_Fourier), and  //
+//the same single-site expression the trial kernel uses, so SCAN's anchor cross + O-site cross composes //
+//to STRATIFIED's all-site cross up to summation order.                                                //
+__global__ void WidomScan_PointFourier(Boxsize Box, const Complex* FrameworkEik, const double3* pts, size_t npts, size_t kpoints, double probeCharge, double* outE)
+{
+  extern __shared__ double sdata[];
+  if(blockIdx.x >= npts) return;
+  const double3 pos = pts[blockIdx.x];
+  const double alpha = Box.Alpha; const double alpha_squared = alpha * alpha;
+  const double prefactor = Box.Prefactor * (2.0 * M_PI / Box.Volume);
+  const size_t ky_max = Box.kmax.y;
+  const size_t kz_max = Box.kmax.z;
+  const double3 ax = {Box.InverseCell[0], Box.InverseCell[3], Box.InverseCell[6]};
+  const double3 ay = {Box.InverseCell[1], Box.InverseCell[4], Box.InverseCell[7]};
+  const double3 az = {Box.InverseCell[2], Box.InverseCell[5], Box.InverseCell[8]};
+  double E = 0.0;
+  for(size_t kxyz = threadIdx.x; kxyz < kpoints; kxyz += blockDim.x)
+  {
+    int kz = kxyz%(2 * kz_max + 1) - kz_max;
+    int kxy= kxyz/(2 * kz_max + 1);
+    int kx = kxy /(2 * ky_max + 1);
+    int ky = kxy %(2 * ky_max + 1) - ky_max;
+    double ksqr = static_cast<double>(kx * kx + ky * ky + kz * kz);
+    double3 kvec_x = ax * 2.0 * M_PI * (double) kx;
+    double3 kvec_y = ay * 2.0 * M_PI * (double) ky;
+    double3 kvec_z = az * 2.0 * M_PI * (double) kz;
+    const double factor = (kx == 0) ? (1.0 * prefactor) : (2.0 * prefactor);
+    double3 tempkvec = kvec_x + kvec_y + kvec_z;
+    const double rksq = dot(tempkvec, tempkvec);
+    if(Box.UseLAMMPSEwald) //Overwrite ksqr if we use the LAMMPS Setup for Ewald//
+    {
+      const double lx = Box.Cell[0]; const double ly = Box.Cell[4]; const double lz = Box.Cell[8];
+      const double xy = Box.Cell[3]; const double xz = Box.Cell[6]; const double yz = Box.Cell[7];
+      const double ux = 2*M_PI/lx;
+      const double uy = 2*M_PI*(-xy)/lx/ly;
+      const double uz = 2*M_PI*(xy*yz - ly*xz)/lx/ly/lz;
+      const double vy = 2*M_PI/ly;
+      const double vz = 2*M_PI*(-yz)/ly/lz;
+      const double wz = 2*M_PI/lz;
+      const double kvecx = kx*ux;
+      const double kvecy = kx*uy + ky*vy;
+      const double kvecz = kx*uz + ky*vz + kz*wz;
+      ksqr  = kvecx*kvecx + kvecy*kvecy + kvecz*kvecz;
+    }
+    if((ksqr > 1e-10) && (ksqr < Box.ReciprocalCutOff))
+    {
+      const double temp  = factor * std::exp((-0.25 / alpha_squared) * rksq) / rksq;
+      const double phase = dot(tempkvec, pos);
+      const double ckr = probeCharge * std::cos(phase);
+      const double cki = probeCharge * std::sin(phase);
+      E += temp * 2.0 * (FrameworkEik[kxyz].real * ckr + FrameworkEik[kxyz].imag * cki);
+    }
+  }
+  sdata[threadIdx.x] = E;
+  __syncthreads();
+  int i_red = blockDim.x / 2;
+  while(i_red != 0)
+  {
+    if(threadIdx.x < i_red) sdata[threadIdx.x] += sdata[threadIdx.x + i_red];
+    __syncthreads();
+    i_red /= 2;
+  }
+  if(threadIdx.x == 0) outE[blockIdx.x] = sdata[0];
+}
+
+//Rigorous reciprocal-space bound for the Fourier pre-filter: PhiBound = sum_k 2 temp_k |F_k| over EXACTLY the gated//
+//k set and prefactors the trial kernel sums. For guest sites with charges q_s the cross term satisfies             //
+//|E_cross| = |sum_k 2 temp_k Re(F_k conj(c_k))| <= sum_k 2 temp_k |F_k| |c_k| <= (sum_s |q_s|) * PhiBound, and the  //
+//self term sum_k temp_k |c_k|^2 is >= 0; hence E_t >= E_vdw + E_real - (sum_s|q_s|) PhiBound - Excl + Tail always. //
+//One block; every thread strides over k; block reduction.                                                          //
+__global__ void WidomScan_RecipBound(Boxsize Box, const Complex* FrameworkEik, size_t kpoints, double* out)
+{
+  extern __shared__ double sdata[];
+  const double alpha = Box.Alpha; const double alpha_squared = alpha * alpha;
+  const double prefactor = Box.Prefactor * (2.0 * M_PI / Box.Volume);
+  const size_t ky_max = Box.kmax.y;
+  const size_t kz_max = Box.kmax.z;
+  const double3 ax = {Box.InverseCell[0], Box.InverseCell[3], Box.InverseCell[6]};
+  const double3 ay = {Box.InverseCell[1], Box.InverseCell[4], Box.InverseCell[7]};
+  const double3 az = {Box.InverseCell[2], Box.InverseCell[5], Box.InverseCell[8]};
+  double B = 0.0;
+  for(size_t kxyz = threadIdx.x; kxyz < kpoints; kxyz += blockDim.x)
+  {
+    int kz = kxyz%(2 * kz_max + 1) - kz_max;
+    int kxy= kxyz/(2 * kz_max + 1);
+    int kx = kxy /(2 * ky_max + 1);
+    int ky = kxy %(2 * ky_max + 1) - ky_max;
+    double ksqr = static_cast<double>(kx * kx + ky * ky + kz * kz);
+    double3 kvec_x = ax * 2.0 * M_PI * (double) kx;
+    double3 kvec_y = ay * 2.0 * M_PI * (double) ky;
+    double3 kvec_z = az * 2.0 * M_PI * (double) kz;
+    const double factor = (kx == 0) ? (1.0 * prefactor) : (2.0 * prefactor);
+    double3 tempkvec = kvec_x + kvec_y + kvec_z;
+    const double rksq = dot(tempkvec, tempkvec);
+    if(Box.UseLAMMPSEwald) //Overwrite ksqr if we use the LAMMPS Setup for Ewald//
+    {
+      const double lx = Box.Cell[0]; const double ly = Box.Cell[4]; const double lz = Box.Cell[8];
+      const double xy = Box.Cell[3]; const double xz = Box.Cell[6]; const double yz = Box.Cell[7];
+      const double ux = 2*M_PI/lx;
+      const double uy = 2*M_PI*(-xy)/lx/ly;
+      const double uz = 2*M_PI*(xy*yz - ly*xz)/lx/ly/lz;
+      const double vy = 2*M_PI/ly;
+      const double vz = 2*M_PI*(-yz)/ly/lz;
+      const double wz = 2*M_PI/lz;
+      const double kvecx = kx*ux;
+      const double kvecy = kx*uy + ky*vy;
+      const double kvecz = kx*uz + ky*vz + kz*wz;
+      ksqr  = kvecx*kvecx + kvecy*kvecy + kvecz*kvecz;
+    }
+    if((ksqr > 1e-10) && (ksqr < Box.ReciprocalCutOff))
+    {
+      const double temp = factor * std::exp((-0.25 / alpha_squared) * rksq) / rksq;
+      const double Fr = FrameworkEik[kxyz].real, Fi = FrameworkEik[kxyz].imag;
+      B += temp * 2.0 * sqrt(Fr * Fr + Fi * Fi);
+    }
+  }
+  sdata[threadIdx.x] = B;
+  __syncthreads();
+  int i_red = blockDim.x / 2;
+  while(i_red != 0)
+  {
+    if(threadIdx.x < i_red) sdata[threadIdx.x] += sdata[threadIdx.x + i_red];
+    __syncthreads();
+    i_red /= 2;
+  }
+  if(threadIdx.x == 0) out[0] = sdata[0];
+}
+
+//Kernel A (B1 for SCAN): one block per trial id; VDW + real over sites [firstSite, Nsites) against all   //
+//framework atoms, trial-level overlap flag with the production rule; threads keep computing (no divergent //
+//abort). Also emits the anchor position (raw dump / debugging).                                          //
+__global__ void WidomScan_TrialVDWReal(Boxsize Box, Atoms* System, ForceField FF, int3 NComps, WidomScanParams P,
+                                       const size_t* trialIds, size_t nTrials, double* outVDW, double* outReal, int* outFlag, double3* outAnchor)
+{
+  //Dynamic shared layout (no static __shared__ next to the extern array, see WidomScan_PointPass):           //
+  //[0, 3*blockDim) reduction slots vdw/real/flag, then WIDOMSCAN_MAXSITES double3 site positions.           //
+  extern __shared__ double sdata[];
+  double3* sp = (double3*)(sdata + 3 * blockDim.x);
+  if(blockIdx.x >= nTrials) return;
+  const size_t g = trialIds[blockIdx.x];
+  const size_t voxel = g / P.X; const size_t sample = g % P.X;
+  if(threadIdx.x == 0) { WidomScan_TrialSites(P, Box.Cell, voxel, sample, sp); }
+  __syncthreads();
+  double Evdw = 0.0, Ereal = 0.0; bool flag = false;
+  for(size_t comp = 0; comp < (size_t)NComps.y; comp++)
+  {
+    const Atoms Component = System[comp];
+    const size_t Natom = Component.size;
+    for(size_t a = threadIdx.x; a < Natom; a += blockDim.x)
+    {
+      const double3 fpos = Component.pos[a];
+      const double scaleA = Component.scale[a];
+      const double chargeA = Component.charge[a];
+      const double scalingCoulombA = Component.scaleCoul[a];
+      const size_t typeA = Component.Type[a];
+      for(size_t s = P.firstSite; s < P.Nsites; s++)
+      {
+        double3 posvec = fpos - sp[s];
+        PBC(posvec, Box.Cell, Box.InverseCell, Box.Cubic);
+        const double rr_dot = dot(posvec, posvec);
+        if(rr_dot < FF.CutOffVDW)
+        {
+          double result[2] = {0.0, 0.0};
+          const size_t typeB = P.type[s];
+          const double scaling = scaleA * 1.0;
+          const size_t row = typeA*FF.size+typeB;
+          const double FFarg[5] = {FF.epsilon[row], FF.sigma[row], FF.z[row], FF.shift[row], FF.C10[row]};
+          VDW(FFarg, rr_dot, scaling, result, FF.Use1264);
+          if(result[0] > FF.OverlapCriteria){ flag = true; }
+          if(rr_dot < 0.01) { flag = true; } //DistanceCheck//
+          Evdw += result[0];
+        }
+        if (!FF.noCharges && rr_dot < FF.CutOffCoul)
+        {
+          const double r = sqrt(rr_dot);
+          const double scalingCoul = scalingCoulombA * 1.0;
+          double resultCoul[2] = {0.0, 0.0};
+          CoulombReal(chargeA, P.q[s], r, scalingCoul, resultCoul, Box.Prefactor, Box.Alpha);
+          Ereal += resultCoul[0];
+        }
+      }
+    }
+  }
+  const double3 anchor = sp[0]; //read before the reductions touch shared memory//
+  sdata[threadIdx.x]                  = Evdw;
+  sdata[threadIdx.x + blockDim.x]     = Ereal;
+  sdata[threadIdx.x + 2 * blockDim.x] = flag ? 1.0 : 0.0;
+  __syncthreads();
+  int i_red = blockDim.x / 2;
+  while(i_red != 0)
+  {
+    if(threadIdx.x < i_red)
+    {
+      sdata[threadIdx.x]                  += sdata[threadIdx.x + i_red];
+      sdata[threadIdx.x + blockDim.x]     += sdata[threadIdx.x + i_red + blockDim.x];
+      sdata[threadIdx.x + 2 * blockDim.x] += sdata[threadIdx.x + i_red + 2 * blockDim.x];
+    }
+    __syncthreads();
+    i_red /= 2;
+  }
+  if(threadIdx.x == 0)
+  {
+    outVDW[blockIdx.x]    = sdata[0];
+    outReal[blockIdx.x]   = sdata[blockDim.x];
+    outFlag[blockIdx.x]   = (sdata[2 * blockDim.x] > 0.0) ? 1 : 0;
+    outAnchor[blockIdx.x] = anchor;
+  }
+}
+
+//Kernel B (B2): Fourier for surviving trials. cross = 2 sum_k temp Re[S_frame conj(ck_cross)] over sites  //
+//[crossFirstSite, Nsites); self = sum_k temp |ck_all|^2 built from ALL guest sites INCLUDING the anchor. //
+//Same k packing / gating / prefactors as Fourier_Ewald_Diff, whose insertion result this reproduces      //
+//(same-type term with an empty adsorbate Eik = temp*|ck_new|^2; cross term = 2 * temp * (F . ck_new)).   //
+__global__ void WidomScan_TrialFourier(Boxsize Box, const Complex* FrameworkEik, WidomScanParams P,
+                                       const size_t* trialIds, size_t nTrials, size_t kpoints, double* outCross, double* outSelf)
+{
+  //Dynamic shared layout: [0, 2*blockDim) reduction slots cross/self, then WIDOMSCAN_MAXSITES double3 sites.//
+  extern __shared__ double sdata[];
+  double3* sp = (double3*)(sdata + 2 * blockDim.x);
+  if(blockIdx.x >= nTrials) return;
+  const size_t g = trialIds[blockIdx.x];
+  const size_t voxel = g / P.X; const size_t sample = g % P.X;
+  if(threadIdx.x == 0) WidomScan_TrialSites(P, Box.Cell, voxel, sample, sp);
+  __syncthreads();
+  const double alpha = Box.Alpha; const double alpha_squared = alpha * alpha;
+  const double prefactor = Box.Prefactor * (2.0 * M_PI / Box.Volume);
+  const size_t ky_max = Box.kmax.y;
+  const size_t kz_max = Box.kmax.z;
+  const double3 ax = {Box.InverseCell[0], Box.InverseCell[3], Box.InverseCell[6]};
+  const double3 ay = {Box.InverseCell[1], Box.InverseCell[4], Box.InverseCell[7]};
+  const double3 az = {Box.InverseCell[2], Box.InverseCell[5], Box.InverseCell[8]};
+  double Ecross = 0.0, Eself = 0.0;
+  for(size_t kxyz = threadIdx.x; kxyz < kpoints; kxyz += blockDim.x)
+  {
+    int kz = kxyz%(2 * kz_max + 1) - kz_max;
+    int kxy= kxyz/(2 * kz_max + 1);
+    int kx = kxy /(2 * ky_max + 1);
+    int ky = kxy %(2 * ky_max + 1) - ky_max;
+    double ksqr = static_cast<double>(kx * kx + ky * ky + kz * kz);
+    double3 kvec_x = ax * 2.0 * M_PI * (double) kx;
+    double3 kvec_y = ay * 2.0 * M_PI * (double) ky;
+    double3 kvec_z = az * 2.0 * M_PI * (double) kz;
+    const double factor = (kx == 0) ? (1.0 * prefactor) : (2.0 * prefactor);
+    double3 tempkvec = kvec_x + kvec_y + kvec_z;
+    const double rksq = dot(tempkvec, tempkvec);
+    if(Box.UseLAMMPSEwald) //Overwrite ksqr if we use the LAMMPS Setup for Ewald//
+    {
+      const double lx = Box.Cell[0]; const double ly = Box.Cell[4]; const double lz = Box.Cell[8];
+      const double xy = Box.Cell[3]; const double xz = Box.Cell[6]; const double yz = Box.Cell[7];
+      const double ux = 2*M_PI/lx;
+      const double uy = 2*M_PI*(-xy)/lx/ly;
+      const double uz = 2*M_PI*(xy*yz - ly*xz)/lx/ly/lz;
+      const double vy = 2*M_PI/ly;
+      const double vz = 2*M_PI*(-yz)/ly/lz;
+      const double wz = 2*M_PI/lz;
+      const double kvecx = kx*ux;
+      const double kvecy = kx*uy + ky*vy;
+      const double kvecz = kx*uz + ky*vz + kz*wz;
+      ksqr  = kvecx*kvecx + kvecy*kvecy + kvecz*kvecz;
+    }
+    if((ksqr > 1e-10) && (ksqr < Box.ReciprocalCutOff))
+    {
+      const double temp = factor * std::exp((-0.25 / alpha_squared) * rksq) / rksq;
+      double allr = 0.0, alli = 0.0, crr = 0.0, cri = 0.0;
+      for(size_t s = 0; s < P.Nsites; s++)
+      {
+        const double phase = dot(tempkvec, sp[s]);
+        const double ckr = P.q[s] * std::cos(phase);
+        const double cki = P.q[s] * std::sin(phase);
+        allr += ckr; alli += cki;
+        if(s >= P.crossFirstSite) { crr += ckr; cri += cki; }
+      }
+      Ecross += temp * 2.0 * (FrameworkEik[kxyz].real * crr + FrameworkEik[kxyz].imag * cri);
+      Eself  += temp * (allr * allr + alli * alli);
+    }
+  }
+  sdata[threadIdx.x]              = Ecross;
+  sdata[threadIdx.x + blockDim.x] = Eself;
+  __syncthreads();
+  int i_red = blockDim.x / 2;
+  while(i_red != 0)
+  {
+    if(threadIdx.x < i_red)
+    {
+      sdata[threadIdx.x]              += sdata[threadIdx.x + i_red];
+      sdata[threadIdx.x + blockDim.x] += sdata[threadIdx.x + i_red + blockDim.x];
+    }
+    __syncthreads();
+    i_red /= 2;
+  }
+  if(threadIdx.x == 0) { outCross[blockIdx.x] = sdata[0]; outSelf[blockIdx.x] = sdata[blockDim.x]; }
+}
+
+//Host helper: chunked point passes (VDW/real/minR/flag for one probe type+charge, and optionally the//
+//reciprocal cross term) over a host list of points.                                                  //
+static void WidomScan_RunPointPass(Simulations& Sims, ForceField& FF, int3 NComps, size_t probeType, double probeCharge, bool DoFourier, size_t kpoints,
+                                   const std::vector<double3>& pts, std::vector<double>& Evdw, std::vector<double>& Ereal, std::vector<double>& MinR, std::vector<int>& Flag, std::vector<double>& Erecip)
+{
+  const size_t Npts = pts.size();
+  const size_t Nthread = 128;
+  const size_t MaxBatch = (size_t)1 << 20;
+  const size_t Batch = std::min(MaxBatch, Npts);
+  Evdw.assign(Npts, 0.0); Ereal.assign(Npts, 0.0); MinR.assign(Npts, 1.0e30); Flag.assign(Npts, 0); Erecip.assign(Npts, 0.0);
+  if(Npts == 0) return;
+  double3* d_pts; cudaMalloc(&d_pts, Batch * sizeof(double3));
+  double* d_vdw; cudaMalloc(&d_vdw, Batch * sizeof(double));
+  double* d_real; cudaMalloc(&d_real, Batch * sizeof(double));
+  double* d_minr; cudaMalloc(&d_minr, Batch * sizeof(double));
+  int*    d_flag; cudaMalloc(&d_flag, Batch * sizeof(int));
+  double* d_four = nullptr; if(DoFourier) cudaMalloc(&d_four, Batch * sizeof(double));
+  for(size_t offset = 0; offset < Npts; offset += Batch)
+  {
+    const size_t n = std::min(Batch, Npts - offset);
+    cudaMemcpy(d_pts, pts.data() + offset, n * sizeof(double3), cudaMemcpyHostToDevice);
+    WidomScan_PointPass<<<n, Nthread, 4 * Nthread * sizeof(double)>>>(Sims.Box, Sims.d_a, FF, NComps, probeType, probeCharge, d_pts, n, d_vdw, d_real, d_minr, d_flag);
+    checkCUDAErrorVDW("error in WidomScan_PointPass kernel"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_PointPass kernel (after sync)");
+    cudaMemcpy(Evdw.data() + offset, d_vdw, n * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(Ereal.data() + offset, d_real, n * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(MinR.data() + offset, d_minr, n * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(Flag.data() + offset, d_flag, n * sizeof(int), cudaMemcpyDeviceToHost);
+    if(DoFourier)
+    {
+      WidomScan_PointFourier<<<n, Nthread, Nthread * sizeof(double)>>>(Sims.Box, Sims.Box.FrameworkEik, d_pts, n, kpoints, probeCharge, d_four);
+      checkCUDAErrorVDW("error in WidomScan_PointFourier kernel"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_PointFourier kernel (after sync)");
+      cudaMemcpy(Erecip.data() + offset, d_four, n * sizeof(double), cudaMemcpyDeviceToHost);
+    }
+  }
+  cudaFree(d_pts); cudaFree(d_vdw); cudaFree(d_real); cudaFree(d_minr); cudaFree(d_flag); if(DoFourier) cudaFree(d_four);
+}
+
+//Write one .cube in the exact layout WriteWidomEnergyGrid uses (triclinic-correct voxel vectors, Bohr).//
+static void WidomScan_WriteCube(const std::string& filename, const std::string& title, const std::string& subtitle, const double* C, int nx, int ny, int nz, const std::vector<double>& vals)
+{
+  const double ANG_TO_BOHR = 1.8897259885789;
+  std::ofstream f(filename, std::ios::out);
+  f << title << "\n" << subtitle << "\n";
+  f << std::fixed << std::setprecision(6);
+  f << "    1    0.000000    0.000000    0.000000\n";
+  f << std::scientific << std::setprecision(6);
+  f << nx << " " << (C[0]/nx)*ANG_TO_BOHR << " " << (C[1]/nx)*ANG_TO_BOHR << " " << (C[2]/nx)*ANG_TO_BOHR << "\n";
+  f << ny << " " << (C[3]/ny)*ANG_TO_BOHR << " " << (C[4]/ny)*ANG_TO_BOHR << " " << (C[5]/ny)*ANG_TO_BOHR << "\n";
+  f << nz << " " << (C[6]/nz)*ANG_TO_BOHR << " " << (C[7]/nz)*ANG_TO_BOHR << " " << (C[8]/nz)*ANG_TO_BOHR << "\n";
+  f << "    1    1.000000    0.000000    0.000000    0.000000\n";
+  for(int ix = 0; ix < nx; ix++)
+    for(int iy = 0; iy < ny; iy++)
+    {
+      int col = 0;
+      for(int iz = 0; iz < nz; iz++)
+      {
+        const size_t v = (size_t)ix*(size_t)ny*(size_t)nz + (size_t)iy*(size_t)nz + (size_t)iz;
+        f << " " << std::setw(13) << vals[v];
+        if(++col % 6 == 0) { f << "\n"; }
+      }
+      if(col % 6 != 0) f << "\n";
+    }
+  f.close();
+}
+
+//================================================================================================//
+//  Driver. One-shot, non-MC. Called from main.cpp right after Compute_EnergyGrid's hook, only when   //
+//  ComputeWidomEnergyGrid is on AND WidomEnergyGridMethod is scan|stratified.                        //
+//================================================================================================//
+void Compute_WidomScanGrid(Variables& Vars, size_t systemId)
+{
+  Components&  SystemComponents = Vars.SystemComponents[systemId];
+  Simulations& Sims             = Vars.Sims[systemId];
+  ForceField&  FF               = Vars.device_FF; //device pointers; scalars identical to host copy//
+  Boxsize&     HostBox          = Vars.Box[systemId];
+  FILE*        OUT              = SystemComponents.OUTPUT;
+  const double K                = Vars.Constants.energy_to_kelvin;
+  if(!SystemComponents.ComputeWidomEnergyGrid) return;
+  if(SystemComponents.WidomEnergyGridMethod == MC) return;
+  const int  method   = SystemComponents.WidomEnergyGridMethod;
+  const char* mname_method = (method == SCAN) ? "scan" : "stratified";
+  const double tstart_all = omp_get_wtime();
+
+  fprintf(OUT, "\n================= WIDOM ENERGY GRID: ONE-SHOT %s GENERATOR (NOT MC-SAMPLED) =================\n", (method == SCAN) ? "SCAN (METHOD 1)" : "STRATIFIED (METHOD 2)");
+
+  //--- Seed: user-set, else derived from RandomSeed via a splitmix64 mix (read_movies_stats_print cannot see Vars.Random) ---//
+  if(!SystemComponents.WidomEnergyGridSeedSet)
+  {
+    SystemComponents.WidomEnergyGridSeed = WidomScan_splitmix64((unsigned long long)(long long)Vars.Random.RANDOMSEED);
+    fprintf(OUT, "WidomScanGrid: seed derived from RandomSeed %d via splitmix64 -> %llu\n", Vars.Random.RANDOMSEED, SystemComponents.WidomEnergyGridSeed);
+  }
+  else fprintf(OUT, "WidomScanGrid: user-set seed %llu\n", SystemComponents.WidomEnergyGridSeed);
+  const unsigned long long seed = SystemComponents.WidomEnergyGridSeed;
+
+  //--- Cell (fresh host copy of the device box, like the MC phase-end write) and lattice ---//
+  cudaMemcpy(HostBox.Cell,        Sims.Box.Cell,        9 * sizeof(double), cudaMemcpyDeviceToHost);
+  cudaMemcpy(HostBox.InverseCell, Sims.Box.InverseCell, 9 * sizeof(double), cudaMemcpyDeviceToHost);
+  HostBox.Volume = Sims.Box.Volume;
+  const double* C = HostBox.Cell;
+  const int nx = SystemComponents.WidomEnergyGridPoints.x;
+  const int ny = SystemComponents.WidomEnergyGridPoints.y;
+  const int nz = SystemComponents.WidomEnergyGridPoints.z;
+  const size_t Nvox = (size_t)nx * (size_t)ny * (size_t)nz;
+  const int3 NComps = SystemComponents.NComponents;
+  const size_t kpoints = ((size_t)Sims.Box.kmax.x + 1) * (2 * (size_t)Sims.Box.kmax.y + 1) * (2 * (size_t)Sims.Box.kmax.z + 1);
+  const bool HaveEik = (Sims.Box.FrameworkEik != nullptr) && (SystemComponents.FrameworkEik.size() > 0);
+  const double theta   = SystemComponents.WidomEnergyGridThreshold;   //internal units//
+  const bool   thetaOn = theta < 1.0e29;
+  const double Beta = SystemComponents.Beta;
+
+  Allocate_WidomGridArrays(SystemComponents); //the SAME accumulators the MC path fills//
+
+  //Voxel centers via the writer's exact expression (rows coincide 1:1 with MC-mode .grid rows)//
+  std::vector<double3> Centers(Nvox);
+  for(int ix = 0; ix < nx; ix++)
+    for(int iy = 0; iy < ny; iy++)
+      for(int iz = 0; iz < nz; iz++)
+        Centers[(size_t)ix*(size_t)ny*(size_t)nz + (size_t)iy*(size_t)nz + (size_t)iz] = WidomGrid_VoxelCenter(C, nx, ny, nz, ix, iy, iz);
+
+  std::string dirname = "WidomEnergyGrid/System_" + std::to_string(systemId) + "/";
+  std::filesystem::path cwd = std::filesystem::current_path();
+  std::filesystem::create_directories(cwd / dirname);
+
+  for(int comp = NComps.y; comp < NComps.x; comp++)
+  {
+    const double tstart = omp_get_wtime();
+    const size_t M = SystemComponents.Moleculesize[comp];
+    std::string mname = (comp < (int)SystemComponents.MoleculeName.size()) ? SystemComponents.MoleculeName[comp] : ("Component_" + std::to_string(comp));
+    if(M > WIDOMSCAN_MAXSITES || M == 0)
+    {
+      fprintf(OUT, "WARNING: WidomScanGrid: component %d (%s) has %zu sites (> %d supported), SKIPPING this component (no grid written for it)\n", comp, mname.c_str(), M, WIDOMSCAN_MAXSITES);
+      continue;
+    }
+    if(SystemComponents.WidomGridSumW[comp].size() != Nvox) continue;
+
+    //--- Rigid template from the .def: HostSystem[comp].pos/charge/Type[0..M) (MoleculeDefinitionParser) ---//
+    const Atoms& Tmpl = SystemComponents.HostSystem[comp];
+    std::vector<double3> sitevec(M); std::vector<double> q(M), proj(M, 0.0); std::vector<size_t> type(M);
+    for(size_t a = 0; a < M; a++) { sitevec[a] = Tmpl.pos[a] - Tmpl.pos[0]; q[a] = Tmpl.charge[a]; type[a] = Tmpl.Type[a]; }
+    //linear molecule? (fibonacci path needs it: one direction defines the orientation)//
+    bool linear = (M <= 2);
+    double3 u = {0.0, 0.0, 1.0};
+    if(M >= 2)
+    {
+      const double L = std::sqrt(dot(sitevec[1], sitevec[1]));
+      if(L > 1e-12) u = sitevec[1] * (1.0 / L);
+      linear = (L > 1e-12);
+      for(size_t a = 1; a < M && linear; a++)
+      {
+        proj[a] = dot(sitevec[a], u);
+        const double3 perp = sitevec[a] - u * proj[a];
+        if(std::sqrt(dot(perp, perp)) > 1e-6) linear = false;
+      }
+    }
+    size_t X = SystemComponents.WidomEnergyGridTrials;
+    if(method == SCAN && M == 1) X = 1; //monatomic: orientation-free, exactly one evaluation per center//
+    int scheme = SystemComponents.WidomEnergyGridOrientationScheme;
+    if(method == STRATIFIED) scheme = RANDOM_ORIENTATION;
+    if(method == SCAN && scheme == FIBONACCI && M > 1 && !linear)
+    {
+      fprintf(OUT, "WARNING: WidomScanGrid: component %d (%s) is not linear; the fibonacci scheme is defined for linear molecules only, forcing random orientations\n", comp, mname.c_str());
+      scheme = RANDOM_ORIENTATION;
+    }
+    //record the scheme actually used for THIS component only (the .grid header reads it); the global field is never mutated//
+    if((size_t)comp < SystemComponents.WidomGridSchemeUsed.size()) SystemComponents.WidomGridSchemeUsed[comp] = scheme;
+    const bool DoEwaldComp = !FF.noCharges && SystemComponents.hasPartialCharge[comp];
+    if(DoEwaldComp && !HaveEik)
+    {
+      //Without the structure factors the reciprocal cross AND the |dck|^2 self term are missing while the exclusion constant//
+      //(~ -self) would still be subtracted: every E_t would be biased by about -Excl. Not a usable grid: skip the component.//
+      fprintf(OUT, "WARNING: WidomScanGrid: component %d (%s) carries charges but the framework structure factors are unavailable; an Ewald-incomplete grid would be biased by about -(ExclusionIntra+ExclusionAtom), SKIPPING this component (no grid written for it)\n", comp, mname.c_str());
+      continue;
+    }
+    const bool DoFourier = DoEwaldComp && HaveEik;
+    double ExclConst = 0.0;
+    if(DoEwaldComp && SystemComponents.ExclusionIntra.size() > (size_t)comp && SystemComponents.ExclusionAtom.size() > (size_t)comp)
+      ExclConst = SystemComponents.ExclusionIntra[comp] + SystemComponents.ExclusionAtom[comp];
+    const double TailConst = TailCorrectionDifference(SystemComponents, comp, FF.size, Sims.Box.Volume, INSERTION);
+
+    fprintf(OUT, "WidomScanGrid: component %d (%s): %zu sites, anchor = site 0 (%s), %s, method %s, X = %zu trials/voxel, scheme %s, %d x %d x %d voxels (%zu), %zu k-vectors, Ewald %s\n",
+            comp, mname.c_str(), M, (type[0] < SystemComponents.PseudoAtoms.Name.size()) ? SystemComponents.PseudoAtoms.Name[type[0]].c_str() : "?",
+            linear ? "linear" : "non-linear", mname_method, X, (scheme == FIBONACCI) ? "fibonacci" : "random", nx, ny, nz, Nvox, kpoints, DoFourier ? "on" : "off");
+    fprintf(OUT, "WidomScanGrid: constants (internal units): ExclusionIntra+ExclusionAtom = %.10g, Tail = %.10g; threshold %s; beta = %.10g\n",
+            ExclConst, TailConst, thetaOn ? "on" : "off", Beta);
+
+    //--- Device copies of the template + Fibonacci table ---//
+    WidomScanParams P;
+    P.method = method; P.scheme = scheme; P.seed = seed; P.X = X; P.nx = nx; P.ny = ny; P.nz = nz; P.Nsites = M;
+    P.firstSite = (method == SCAN) ? 1 : 0; P.crossFirstSite = (method == SCAN) ? 1 : 0;
+    cudaMalloc(&P.sitevec, M * sizeof(double3)); cudaMemcpy(P.sitevec, sitevec.data(), M * sizeof(double3), cudaMemcpyHostToDevice);
+    cudaMalloc(&P.proj,    M * sizeof(double));  cudaMemcpy(P.proj,    proj.data(),    M * sizeof(double),  cudaMemcpyHostToDevice);
+    cudaMalloc(&P.q,       M * sizeof(double));  cudaMemcpy(P.q,       q.data(),       M * sizeof(double),  cudaMemcpyHostToDevice);
+    cudaMalloc(&P.type,    M * sizeof(size_t));  cudaMemcpy(P.type,    type.data(),    M * sizeof(size_t),  cudaMemcpyHostToDevice);
+    std::vector<double3> fib(X);
+    {
+      //spherical Fibonacci points on S^2 (Gonzalez 2010): z uniform in (-1,1), azimuth stepping by the golden angle//
+      const double golden = (1.0 + std::sqrt(5.0)) / 2.0;
+      for(size_t t = 0; t < X; t++)
+      {
+        const double z = 1.0 - 2.0 * ((double)t + 0.5) / (double)X;
+        const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+        const double phi = 2.0 * M_PI * (double)t / golden;
+        fib[t] = {r * std::cos(phi), r * std::sin(phi), z};
+      }
+    }
+    cudaMalloc(&P.fib, X * sizeof(double3)); cudaMemcpy(P.fib, fib.data(), X * sizeof(double3), cudaMemcpyHostToDevice);
+
+    //--- Stage A: anchor (site 0, charge q_0) at every voxel center: VDW, real, recip-cross, minR, overlap flag ---//
+    //(SCAN reuses these for all X orientations; STRATIFIED uses them only for the reference-configuration search)//
+    std::vector<double> A_vdw, A_real, A_minR, A_recip; std::vector<int> A_flag;
+    const double tA = omp_get_wtime();
+    WidomScan_RunPointPass(Sims, FF, NComps, type[0], q[0], DoFourier && (method == SCAN), kpoints, Centers, A_vdw, A_real, A_minR, A_flag, A_recip);
+    fprintf(OUT, "WidomScanGrid: Stage A anchor pass over %zu voxel centers took %.5f secs\n", Nvox, omp_get_wtime() - tA);
+    {
+      size_t nflag = 0; double vmin = 1e300, vmax = -1e300, rmin = 1e300, rmax = -1e300;
+      for(size_t v = 0; v < Nvox; v++)
+      {
+        if(A_flag[v]) nflag++;
+        else { vmin = std::min(vmin, A_vdw[v]); vmax = std::max(vmax, A_vdw[v]); }
+        rmin = std::min(rmin, A_minR[v]); rmax = std::max(rmax, A_minR[v]);
+      }
+      fprintf(OUT, "WidomScanGrid: Stage A diagnostics: %zu of %zu centers overlap for the anchor type; anchor VDW over clean centers in [%.3f, %.3f] K; minR over all centers in [%.4f, %.4f] A\n",
+              nflag, Nvox, (nflag < Nvox) ? vmin * K : 0.0, (nflag < Nvox) ? vmax * K : 0.0, rmin, rmax);
+    }
+
+    //--- Device buffers for the trial passes ---//
+    const size_t Nthread = 128;
+    size_t Chunk = ((size_t)1 << 20) / X * X; if(Chunk < X) Chunk = X; //whole voxels per chunk (a voxel never straddles a chunk)//
+    const size_t NT = Nvox * X;
+    const size_t Buf = std::min(Chunk, NT);
+    size_t* d_ids;   cudaMalloc(&d_ids,   Buf * sizeof(size_t));
+    size_t* d_sids;  cudaMalloc(&d_sids,  Buf * sizeof(size_t));
+    double* d_vdw;   cudaMalloc(&d_vdw,   Buf * sizeof(double));
+    double* d_real;  cudaMalloc(&d_real,  Buf * sizeof(double));
+    int*    d_flag;  cudaMalloc(&d_flag,  Buf * sizeof(int));
+    double3* d_anc;  cudaMalloc(&d_anc,   Buf * sizeof(double3));
+    double* d_cross; cudaMalloc(&d_cross, Buf * sizeof(double));
+    double* d_self;  cudaMalloc(&d_self,  Buf * sizeof(double));
+
+    //--- Mandatory self-calibration: ONE reference configuration through the production MC path vs the kernels ---//
+    double CalibResidual = 0.0; bool CalibDone = false; size_t refVoxel = 0;
+    {
+      //candidate anchors: the 32 clean centers with the lowest anchor energy; take the first whose trial 0 is NOT a wall//
+      //(a W > 0 reference exercises the full composition), else fall back to the lowest-energy candidate.            //
+      std::vector<std::pair<double, size_t>> cand;
+      for(size_t v = 0; v < Nvox; v++) if(!A_flag[v]) cand.push_back({A_vdw[v] + A_real[v] + A_recip[v], v});
+      std::sort(cand.begin(), cand.end());
+      if(cand.size() > 32) cand.resize(32);
+      const bool found = !cand.empty();
+      WidomScanParams Pcal = P; Pcal.firstSite = 0; Pcal.crossFirstSite = 0; //(i) kernel composition, all sites//
+      double k_vdw = 0.0, k_real = 0.0, k_cross = 0.0, k_self = 0.0; int k_flag = 1;
+      if(!found) fprintf(OUT, "WARNING: WidomScanGrid: every voxel center overlaps the framework for the anchor type; self-calibration skipped\n");
+      else
+      {
+        for(size_t c = 0; c < cand.size(); c++)
+        {
+          refVoxel = cand[c].second;
+          const size_t gref = refVoxel * X;
+          cudaMemcpy(d_ids, &gref, sizeof(size_t), cudaMemcpyHostToDevice);
+          WidomScan_TrialVDWReal<<<1, Nthread, 3 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.d_a, FF, NComps, Pcal, d_ids, 1, d_vdw, d_real, d_flag, d_anc);
+          checkCUDAErrorVDW("error in WidomScan_TrialVDWReal (calibration)"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialVDWReal (calibration) (after sync)");
+          cudaMemcpy(&k_vdw, d_vdw, sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(&k_real, d_real, sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(&k_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost);
+          if(k_flag == 0) break;
+        }
+        if(k_flag != 0)
+        {
+          refVoxel = cand[0].second; //fallback: lowest-energy candidate (its trial 0 is a wall; composition is still checked)//
+          const size_t gref = refVoxel * X;
+          cudaMemcpy(d_ids, &gref, sizeof(size_t), cudaMemcpyHostToDevice);
+          WidomScan_TrialVDWReal<<<1, Nthread, 3 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.d_a, FF, NComps, Pcal, d_ids, 1, d_vdw, d_real, d_flag, d_anc);
+          checkCUDAErrorVDW("error in WidomScan_TrialVDWReal (calibration)"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialVDWReal (calibration) (after sync)");
+          cudaMemcpy(&k_vdw, d_vdw, sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(&k_real, d_real, sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(&k_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost);
+        }
+        const size_t gref = refVoxel * X;
+        cudaMemcpy(d_ids, &gref, sizeof(size_t), cudaMemcpyHostToDevice);
+        if(DoFourier)
+        {
+          WidomScan_TrialFourier<<<1, Nthread, 2 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.Box.FrameworkEik, Pcal, d_ids, 1, kpoints, d_cross, d_self);
+          checkCUDAErrorVDW("error in WidomScan_TrialFourier (calibration)"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialFourier (calibration) (after sync)");
+          cudaMemcpy(&k_cross, d_cross, sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(&k_self,  d_self,  sizeof(double), cudaMemcpyDeviceToHost);
+        }
+        const double E_kernel = k_vdw + k_real + k_cross + k_self - ExclConst + TailConst;
+        //(ii) production path: the SAME sites staged into Sims.New/Old, Calculate_Multiple_Trial_Energy_VDWReal (1 trial, chain = whole molecule), GPU_EwaldDifference_General(INSERTION), tail//
+        std::vector<double3> sp(M);
+        double3* d_sp; cudaMalloc(&d_sp, M * sizeof(double3));
+        WidomScan_EmitSites<<<1, 1>>>(P, Sims.Box, refVoxel, 0, d_sp);
+        checkCUDAErrorVDW("error in WidomScan_EmitSites"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_EmitSites (after sync)");
+        cudaMemcpy(sp.data(), d_sp, M * sizeof(double3), cudaMemcpyDeviceToHost);
+        cudaFree(d_sp);
+        std::vector<double> one(M, 1.0); std::vector<size_t> molid(M, 0);
+        cudaMemcpy(Sims.New.pos,       sp.data(),   M * sizeof(double3), cudaMemcpyHostToDevice);
+        cudaMemcpy(Sims.New.scale,     one.data(),  M * sizeof(double),  cudaMemcpyHostToDevice);
+        cudaMemcpy(Sims.New.charge,    q.data(),    M * sizeof(double),  cudaMemcpyHostToDevice);
+        cudaMemcpy(Sims.New.scaleCoul, one.data(),  M * sizeof(double),  cudaMemcpyHostToDevice);
+        cudaMemcpy(Sims.New.Type,      type.data(), M * sizeof(size_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(Sims.New.MolID,     molid.data(),M * sizeof(size_t),  cudaMemcpyHostToDevice);
+        size_t NHostAtom = 0; size_t NGuestAtom = 0;
+        for(size_t i = 0; i < (size_t)NComps.y; i++)      NHostAtom  += SystemComponents.Moleculesize[i] * SystemComponents.NumberOfMolecule_for_Component[i];
+        for(size_t i = NComps.y; i < (size_t)NComps.x; i++) NGuestAtom += SystemComponents.Moleculesize[i] * SystemComponents.NumberOfMolecule_for_Component[i];
+        const size_t Atomsize = NHostAtom + NGuestAtom;
+        const size_t chainsize = M; const size_t NTrials = 1;
+        size_t HG_Nthread=0; size_t HG_Nblock=0; Setup_threadblock(NHostAtom  * chainsize, HG_Nblock, HG_Nthread);
+        size_t GG_Nthread=0; size_t GG_Nblock=0; Setup_threadblock(NGuestAtom * chainsize, GG_Nblock, GG_Nthread);
+        const size_t HGGG_Nthread = std::max(HG_Nthread, GG_Nthread);
+        const size_t HGGG_Nblock  = HG_Nblock + GG_Nblock;
+        double p_vdw = 0.0, p_real = 0.0; bool p_flag = false;
+        if(Atomsize != 0 && HGGG_Nblock > 0)
+        {
+          Sims.device_flag[0] = false;
+          Calculate_Multiple_Trial_Energy_VDWReal<<<HGGG_Nblock * NTrials, HGGG_Nthread, 2 * HGGG_Nthread * sizeof(double)>>>(Sims.Box, Sims.d_a, Sims.New, FF, Sims.Blocksum, comp, Atomsize, Sims.device_flag, Atomsize * NTrials * chainsize, chainsize, HGGG_Nblock, HG_Nblock, NComps, Sims.ExcludeList);
+          checkCUDAErrorVDW("error in Calculate_Multiple_Trial_Energy_VDWReal (WidomScanGrid calibration)"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in Calculate_Multiple_Trial_Energy_VDWReal (WidomScanGrid calibration) (after sync)");
+          cudaDeviceSynchronize();
+          for(size_t ijk = 0; ijk < HGGG_Nblock; ijk++)               p_vdw  += Sims.Blocksum[ijk];
+          for(size_t ijk = HGGG_Nblock; ijk < 2 * HGGG_Nblock; ijk++) p_real += Sims.Blocksum[ijk];
+          p_flag = Sims.device_flag[0];
+          Sims.device_flag[0] = false;
+        }
+        double p_gg = 0.0, p_hg = 0.0;
+        if(DoEwaldComp)
+        {
+          //stage exactly what Initialize_WaveVector_General(INSERTION, Location 0) reads: Old[0] = first bead, New[0..M-2] = the rest//
+          cudaMemcpy(Sims.Old.pos,       &sp[0],  sizeof(double3), cudaMemcpyHostToDevice);
+          cudaMemcpy(Sims.Old.scale,     &one[0], sizeof(double),  cudaMemcpyHostToDevice);
+          cudaMemcpy(Sims.Old.charge,    &q[0],   sizeof(double),  cudaMemcpyHostToDevice);
+          cudaMemcpy(Sims.Old.scaleCoul, &one[0], sizeof(double),  cudaMemcpyHostToDevice);
+          if(M > 1)
+          {
+            cudaMemcpy(Sims.New.pos,       &sp[1],  (M - 1) * sizeof(double3), cudaMemcpyHostToDevice);
+            cudaMemcpy(Sims.New.scale,     &one[1], (M - 1) * sizeof(double),  cudaMemcpyHostToDevice);
+            cudaMemcpy(Sims.New.charge,    &q[1],   (M - 1) * sizeof(double),  cudaMemcpyHostToDevice);
+            cudaMemcpy(Sims.New.scaleCoul, &one[1], (M - 1) * sizeof(double),  cudaMemcpyHostToDevice);
+          }
+          const double2 Scale = {1.0, 1.0};
+          const double2 EwaldE = GPU_EwaldDifference_General(Sims, FF, SystemComponents, comp, INSERTION, 0, Scale);
+          p_gg = EwaldE.x; p_hg = EwaldE.y;
+          cudaDeviceSynchronize();
+        }
+        const double p_tail = TailCorrectionDifference(SystemComponents, comp, FF.size, Sims.Box.Volume, INSERTION);
+        const double E_prod = p_vdw + p_real + p_gg + p_hg + p_tail;
+        CalibResidual = E_kernel - E_prod; CalibDone = true;
+        fprintf(OUT, "WidomScanGrid: SELF-CALIBRATION at voxel %zu, trial 0 (anchor %.5f %.5f %.5f): kernel  VDW %.6f real %.6f cross %.6f self-excl %.6f tail %.6f total %.6f [K]\n",
+                refVoxel, sp[0].x, sp[0].y, sp[0].z, k_vdw * K, k_real * K, k_cross * K, (k_self - ExclConst) * K, TailConst * K, E_kernel * K);
+        fprintf(OUT, "WidomScanGrid: SELF-CALIBRATION                                          : MC path VDW %.6f real %.6f HGEwald %.6f GGEwald %.6f tail %.6f total %.6f [K]; overlap flags kernel %d / MC %d\n",
+                p_vdw * K, p_real * K, p_hg * K, p_gg * K, p_tail * K, E_prod * K, k_flag, (int)p_flag);
+        fprintf(OUT, "WidomScanGrid: SELF-CALIBRATION residual (kernel - MC path) = %.6f K%s\n", CalibResidual * K,
+                (std::fabs(CalibResidual * K) > 5.0) ? "   <<<<< HARD WARNING: |residual| > 5 K, the scan composition does NOT reproduce the production energy! >>>>>" : " (OK, <= 5 K)");
+        if(k_flag != (int)p_flag) fprintf(OUT, "WidomScanGrid: HARD WARNING: overlap flag differs between the kernel and the MC path at the reference configuration!\n");
+      }
+    }
+
+    //--- Fourier pre-filter margin (threshold on, Ewald on): RIGOROUS, no heuristic and no measured bound.                       ---//
+    //--- For every trial  E_t = E_vdw + E_real + E_cross + E_self - Excl + Tail  with  E_self >= 0  and                            ---//
+    //---   |E_cross(sites in the Fourier cross set)| <= (sum_s |q_s|) * PhiBound,  PhiBound = sum_k 2 temp_k |F_k|  (kernel above), ---//
+    //--- so  E_t >= E_vdw + E_real [+ A_recip, SCAN: the anchor's cross term is exact from Stage A] - margin - Excl + Tail.        ---//
+    //--- A trial whose bound is already >= theta is censored without its Fourier pass; a false censor is impossible. The plan's    ---//
+    //--- voxel-level rule (b) with a measured M_O is superseded by this per-trial bound (B1 runs for all non-wall-voxel trials     ---//
+    //--- anyway, so rule (b) could only ever save the Fourier pass, which this does soundly). Rule (a) stays a point-level skip.  ---//
+    double PhiBound = 0.0, Qcross = 0.0, PrefilterMargin = 0.0;
+    const bool prefilterOn = DoFourier && thetaOn;
+    if(prefilterOn)
+    {
+      double* d_pb; cudaMalloc(&d_pb, sizeof(double));
+      WidomScan_RecipBound<<<1, Nthread, Nthread * sizeof(double)>>>(Sims.Box, Sims.Box.FrameworkEik, kpoints, d_pb);
+      checkCUDAErrorVDW("error in WidomScan_RecipBound kernel"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_RecipBound kernel (after sync)");
+      cudaMemcpy(&PhiBound, d_pb, sizeof(double), cudaMemcpyDeviceToHost); cudaFree(d_pb);
+      for(size_t s = P.crossFirstSite; s < M; s++) Qcross += std::fabs(q[s]);
+      PrefilterMargin = Qcross * PhiBound * (1.0 + 1.0e-12) + 1.0 / K; //+1 K slack covers fp rounding of the bound itself//
+      double Rmeas = 0.0; //for information only: the largest |unit reciprocal potential| actually seen at a clean voxel center//
+      if(method == SCAN && std::fabs(q[0]) > 1e-12) for(size_t v = 0; v < Nvox; v++) if(!A_flag[v]) Rmeas = std::max(Rmeas, std::fabs(A_recip[v] / q[0]));
+      fprintf(OUT, "WidomScanGrid: Fourier pre-filter (rigorous): PhiBound = sum_k 2 temp_k |F_k| = %.3f K/e (largest |unit reciprocal| seen at a clean center: %.3f K/e), sum|q| over the Fourier-cross sites = %.6g e, margin = %.3f K; a trial with E_vdw+E_real%s - Excl + Tail - margin >= theta is provably >= theta and skips the Fourier pass\n",
+              PhiBound * K, Rmeas * K, Qcross, PrefilterMargin * K, (method == SCAN) ? " + anchor recip" : "");
+    }
+
+    //--- Per-voxel point-level classification (SCAN only): rule (a) ---//
+    //wallVoxel: anchor overlaps (exact trial rule on the anchor site: identical in every orientation) or minR < 0.9 A (hard-core rule)//
+    std::vector<unsigned char> wallVoxel(Nvox, 0);
+    size_t nWallVox = 0, nHardCoreVox = 0;
+    if(method == SCAN)
+    {
+      for(size_t v = 0; v < Nvox; v++)
+        if(A_flag[v] || A_minR[v] < 0.9) { wallVoxel[v] = 1; nWallVox++; if(!A_flag[v]) nHardCoreVox++; }
+      fprintf(OUT, "WidomScanGrid: Stage A classification: %zu wall voxels (%zu of them by the 0.9 A hard-core rule alone), %zu voxels enter Stage B\n",
+              nWallVox, nHardCoreVox, Nvox - nWallVox);
+    }
+
+    //--- Optional raw per-trial dump in the existing WidomSamples_* format (positions = anchor) ---//
+    FILE* raw = nullptr;
+    if(SystemComponents.WidomEnergyGridRawDump)
+    {
+      std::string fname = dirname + "WidomSamples_" + std::to_string(comp) + "_" + mname + ".dat";
+      raw = fopen((cwd / fname).c_str(), "w");
+      if(raw != nullptr)
+      {
+        fprintf(raw, "# x[A] y[A] z[A] RosenbluthW E_total[K] E_vdw[K] E_real[K] E_ewald[K] E_tail[K] (first-bead position; energies incl. Ewald reciprocal)\n");
+        fprintf(raw, "# generator=%s: one line per NON-WALL trial whose Fourier pass ran, in fixed (voxel, trial) order; every energy is complete; W is the unthresholded exp(-beta E_total); censored trials (E_total >= theta) are included; trials censored by the rigorous Fourier pre-filter (provably E_total >= theta, Fourier never run) are NOT written\n", mname_method);
+        SystemComponents.WidomGridRawFiles[comp] = raw; //closed by WriteWidomEnergyGrid//
+      }
+      else fprintf(OUT, "WARNING: WidomEnergyGrid: could not open raw dump file %s, raw dump disabled for this component\n", fname.c_str());
+    }
+
+    //--- Stage B / main loop: fixed chunk traversal, ordered host accumulation ---//
+    std::vector<size_t> ids; ids.reserve(Buf);
+    std::vector<size_t> sids; sids.reserve(Buf);
+    std::vector<size_t> sids2; sids2.reserve(Buf);
+    std::vector<double> h_vdw(Buf), h_real(Buf), h_cross(Buf), h_self(Buf), h_cross2(Buf), h_self2(Buf);
+    std::vector<int> h_flag(Buf);
+    std::vector<double3> h_anc(Buf);
+    std::vector<size_t> wallCount(Nvox, 0), censCount(Nvox, 0);
+    std::vector<double> wbuf; wbuf.reserve(X);   //kept W's of the voxel being accumulated (error map second moment)//
+    //per-trial scratch for one chunk, indexed by (g - g0)//
+    std::vector<int>    t_state(Buf);            //0 = not evaluated (point-level skip), 1 = wall, 2 = evaluated//
+    std::vector<size_t> t_slot(Buf), t_fslot(Buf);
+    std::vector<unsigned char> t_pref(Buf);      //0 = Fourier in pass 1; 1 = pre-filtered, Fourier never run; 2 = pre-filtered, Fourier run in pass 2 (minE exactness)//
+    std::vector<double> t_lb(Buf);               //pre-filtered trials: the rigorous lower bound on E_t//
+    size_t nTrialsEvaluated = 0, nFourierEvaluated = 0, nPrefiltered = 0, nPass2 = 0;
+    //E_t composition: ONE definition used by both passes and the accumulation, so a trial's energy is bitwise the same//
+    //whichever pass evaluated it (this is what makes minE exactly theta-independent, not just up to rounding).        //
+    auto composeEt = [&](size_t i, size_t v, double cross, double self, double& Evdw, double& Ereal, double& Eewald) -> double
+    {
+      Evdw = h_vdw[i]; Ereal = h_real[i];
+      if(method == SCAN) { Evdw += A_vdw[v]; Ereal += A_real[v]; }
+      double Ecross = 0.0;
+      if(DoFourier && method == SCAN) Ecross += A_recip[v];
+      Ecross += cross;
+      Eewald = Ecross + self - ExclConst;
+      return Evdw + Ereal + Eewald + TailConst;
+    };
+    const double tB = omp_get_wtime();
+    for(size_t g0 = 0; g0 < NT; g0 += Chunk)
+    {
+      const size_t g1 = std::min(NT, g0 + Chunk);
+      //trial ids to evaluate in this chunk (SCAN skips point-level wall voxels)//
+      ids.clear();
+      for(size_t g = g0; g < g1; g++)
+      {
+        const size_t v = g / X;
+        t_state[g - g0] = 0;
+        if(method == SCAN && wallVoxel[v]) continue;
+        t_slot[g - g0] = ids.size();
+        ids.push_back(g);
+      }
+      const size_t n = ids.size();
+      if(n > 0)
+      {
+        cudaMemcpy(d_ids, ids.data(), n * sizeof(size_t), cudaMemcpyHostToDevice);
+        WidomScan_TrialVDWReal<<<n, Nthread, 3 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.d_a, FF, NComps, P, d_ids, n, d_vdw, d_real, d_flag, d_anc);
+        checkCUDAErrorVDW("error in WidomScan_TrialVDWReal kernel"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialVDWReal kernel (after sync)");
+        cudaMemcpy(h_vdw.data(),  d_vdw,  n * sizeof(double),  cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_real.data(), d_real, n * sizeof(double),  cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_flag.data(), d_flag, n * sizeof(int),     cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_anc.data(),  d_anc,  n * sizeof(double3), cudaMemcpyDeviceToHost);
+        nTrialsEvaluated += n;
+      }
+      //pass-1 survivor compaction: non-wall trials minus the rigorous Fourier pre-filter//
+      sids.clear();
+      for(size_t i = 0; i < n; i++)
+      {
+        const size_t g = ids[i]; const size_t v = g / X; const size_t li = g - g0;
+        if(h_flag[i]) { t_state[li] = 1; continue; }
+        t_state[li] = 2; t_pref[li] = 0;
+        if(!DoFourier) continue;
+        if(prefilterOn)
+        {
+          double lb = h_vdw[i] + h_real[i];
+          if(method == SCAN) lb += A_vdw[v] + A_real[v] + A_recip[v];
+          lb = lb - PrefilterMargin - ExclConst + TailConst;
+          if(lb >= theta) { t_pref[li] = 1; t_lb[li] = lb; nPrefiltered++; continue; } //provably E_t >= lb >= theta//
+        }
+        t_fslot[li] = sids.size();
+        sids.push_back(i); //index into this chunk's evaluated list//
+      }
+      const size_t ns = sids.size();
+      if(ns > 0)
+      {
+        std::vector<size_t> sg(ns); for(size_t i = 0; i < ns; i++) sg[i] = ids[sids[i]];
+        cudaMemcpy(d_sids, sg.data(), ns * sizeof(size_t), cudaMemcpyHostToDevice);
+        WidomScan_TrialFourier<<<ns, Nthread, 2 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.Box.FrameworkEik, P, d_sids, ns, kpoints, d_cross, d_self);
+        checkCUDAErrorVDW("error in WidomScan_TrialFourier kernel"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialFourier kernel (after sync)");
+        cudaMemcpy(h_cross.data(), d_cross, ns * sizeof(double), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_self.data(),  d_self,  ns * sizeof(double), cudaMemcpyDeviceToHost);
+        nFourierEvaluated += ns;
+      }
+      //pass 2 (minE exactness, pre-filter on only): per voxel, take the exact minimum over the pass-1 trials; every pre-filtered//
+      //trial whose rigorous lower bound lies BELOW it could still be the voxel minimum and gets its Fourier pass now. Any other //
+      //pre-filtered trial has E_t >= lb >= that minimum, so afterwards minE is EXACTLY the minimum over all non-wall trials -- //
+      //the same value a theta-off run computes. (A voxel with no pass-1 trial evaluates all of its pre-filtered trials.)       //
+      sids2.clear();
+      if(prefilterOn)
+      {
+        for(size_t g = g0; g < g1; g += X)
+        {
+          const size_t v = g / X;
+          if(method == SCAN && wallVoxel[v]) continue;
+          double best = 1.0e30;
+          for(size_t t = 0; t < X; t++)
+          {
+            const size_t li = g + t - g0;
+            if(t_state[li] != 2 || t_pref[li] != 0) continue;
+            double a, b, c; const double Et = composeEt(t_slot[li], v, h_cross[t_fslot[li]], h_self[t_fslot[li]], a, b, c);
+            if(Et < best) best = Et;
+          }
+          for(size_t t = 0; t < X; t++)
+          {
+            const size_t li = g + t - g0;
+            if(t_state[li] != 2 || t_pref[li] != 1 || !(t_lb[li] < best)) continue;
+            t_pref[li] = 2; t_fslot[li] = sids2.size(); sids2.push_back(t_slot[li]);
+          }
+        }
+        const size_t ns2 = sids2.size();
+        if(ns2 > 0)
+        {
+          std::vector<size_t> sg(ns2); for(size_t i = 0; i < ns2; i++) sg[i] = ids[sids2[i]];
+          cudaMemcpy(d_sids, sg.data(), ns2 * sizeof(size_t), cudaMemcpyHostToDevice);
+          WidomScan_TrialFourier<<<ns2, Nthread, 2 * Nthread * sizeof(double) + WIDOMSCAN_MAXSITES * sizeof(double3)>>>(Sims.Box, Sims.Box.FrameworkEik, P, d_sids, ns2, kpoints, d_cross, d_self);
+          checkCUDAErrorVDW("error in WidomScan_TrialFourier kernel (minE pass)"); cudaDeviceSynchronize(); checkCUDAErrorVDW("error in WidomScan_TrialFourier kernel (minE pass) (after sync)");
+          cudaMemcpy(h_cross2.data(), d_cross, ns2 * sizeof(double), cudaMemcpyDeviceToHost);
+          cudaMemcpy(h_self2.data(),  d_self,  ns2 * sizeof(double), cudaMemcpyDeviceToHost);
+          nFourierEvaluated += ns2; nPass2 += ns2;
+        }
+      }
+      //ordered accumulation: voxel by voxel, trial by trial//
+      for(size_t g = g0; g < g1; g += X)
+      {
+        const size_t v = g / X;
+        SystemComponents.WidomGridTotalSamples[comp] += X;
+        if(method == SCAN && wallVoxel[v])
+        {
+          SystemComponents.WidomGridFailedSamples[comp] += X; wallCount[v] = X;
+          continue;
+        }
+        size_t nonWall = 0;
+        for(size_t t = 0; t < X; t++)
+        {
+          const size_t gg = g + t; const size_t li = gg - g0;
+          if(t_state[li] == 1) { SystemComponents.WidomGridFailedSamples[comp]++; wallCount[v]++; continue; }
+          const size_t i = t_slot[li];
+          nonWall++;
+          if(t_pref[li] == 1)
+          {
+            //Fourier never run: E_t >= lb >= theta rigorously => censored, W = 0, in the denominator. No energy exists for it, so//
+            //it is not in minE (a fully evaluated trial of this voxel is <= lb), not in the raw dump, and not in the global sums //
+            //(the omitted true W is <= exp(-beta*theta), ~5e-8 at 5000 K / 298 K).                                              //
+            SystemComponents.WidomGridAboveThreshold[comp]++; censCount[v]++;
+            continue;
+          }
+          double cross = 0.0, self = 0.0;
+          if(DoFourier)
+          {
+            const size_t f = t_fslot[li];
+            if(t_pref[li] == 0) { cross = h_cross[f];  self = h_self[f];  }
+            else                { cross = h_cross2[f]; self = h_self2[f]; }
+          }
+          double Evdw, Ereal, Eewald;
+          const double Et = composeEt(i, v, cross, self, Evdw, Ereal, Eewald);
+          const double W  = std::exp(-Beta * Et);
+          //global accumulators: every fully evaluated attempt, UNTHRESHOLDED W//
+          SystemComponents.WidomGridGlobalSumW[comp]  += W;
+          SystemComponents.WidomGridGlobalSumEW[comp] += Et * W;
+          if(Et < SystemComponents.WidomGridMinE[comp][v]) SystemComponents.WidomGridMinE[comp][v] = Et; //exact min over all non-wall trials (pass 2 guarantees it)//
+          if(thetaOn && Et >= theta)
+          {
+            SystemComponents.WidomGridAboveThreshold[comp]++; censCount[v]++;
+          }
+          else
+          {
+            SystemComponents.WidomGridSumW[comp][v]      += W;
+            SystemComponents.WidomGridSumEW[comp][v]     += Et * W;
+            SystemComponents.WidomGridSumEwaldW[comp][v] += Eewald * W;
+            wbuf.push_back(W); //error map: EXACTLY the SumW membership (walls/censored are absent = W=0, and stay in count=X)//
+          }
+          if(raw != nullptr)
+            fprintf(raw, "%g %g %g %g %g %g %g %g %g\n", h_anc[i].x, h_anc[i].y, h_anc[i].z, W, Et * K, Evdw * K, Ereal * K, Eewald * K, TailConst * K);
+        }
+        if(nonWall > 0) SystemComponents.WidomGridCounts[comp][v] += X; //count = X on >= 1 non-wall trial; count = 0 reserved for true walls//
+        //error map second moment, scaled by this voxel's largest kept W (fixed trial order; the max is order-free). Raw W^2 would   //
+        //flush to zero below W ~ 1e-154 (betaF > 354) and report SE = 0 on the least-determined voxels; sum_t (W_t/Wmax)^2 cannot.   //
+        if(!wbuf.empty())
+        {
+          double Wmax = 0.0;
+          for(size_t t = 0; t < wbuf.size(); t++) if(wbuf[t] > Wmax) Wmax = wbuf[t];
+          if(Wmax > 0.0)
+          {
+            double s = 0.0;
+            for(size_t t = 0; t < wbuf.size(); t++) { const double w = wbuf[t] / Wmax; s += w * w; }
+            SystemComponents.WidomGridSumW2Scaled[comp][v] = s;
+            SystemComponents.WidomGridMaxW[comp][v]        = Wmax;
+          }
+          wbuf.clear();
+        }
+      }
+    }
+    const double tBend = omp_get_wtime();
+    const size_t nPrefilterSkips = nPrefiltered - nPass2; //flagged by the pre-filter and never Fourier-evaluated//
+    fprintf(OUT, "WidomScanGrid: Stage B: %zu trials evaluated (VDW+real), %zu Fourier evaluations (%zu of them in the minE pass), %zu trials flagged by the rigorous Fourier pre-filter of which %zu were censored without a Fourier pass, took %.5f secs\n",
+            nTrialsEvaluated, nFourierEvaluated, nPass2, nPrefiltered, nPrefilterSkips, tBend - tB);
+
+    //--- Censuses ---//
+    size_t nWallTrials = SystemComponents.WidomGridFailedSamples[comp];
+    size_t nCensTrials = SystemComponents.WidomGridAboveThreshold[comp];
+    size_t nWallVoxels = 0, nAllCensVoxels = 0, nSupportVoxels = 0, nAdsVoxels = 0;
+    for(size_t v = 0; v < Nvox; v++)
+    {
+      const size_t cnt  = SystemComponents.WidomGridCounts[comp][v];
+      const double sumW = SystemComponents.WidomGridSumW[comp][v];
+      if(cnt == 0) nWallVoxels++;
+      else if(sumW <= 0.0) nAllCensVoxels++;
+      else
+      {
+        nSupportVoxels++;
+        //adsorption-possible: defined (count > 0, meanW > 0 as the writer tests it) AND E_W <= 0 K = the certificate's default 'eads:0' support//
+        if(sumW / (double)cnt > 0.0 && SystemComponents.WidomGridSumEW[comp][v] / sumW * K <= 0.0) nAdsVoxels++;
+      }
+    }
+    const double wall_end = omp_get_wtime();
+    fprintf(OUT, "WidomScanGrid: component %d (%s): %zu voxels: %zu wall (count=0), %zu with count=X but sum(W)=0 (every non-wall trial censored or W underflowed -> betaF=50), %zu with support; %zu wall trials, %zu above-threshold trials of %zu; took %.5f secs\n",
+            comp, mname.c_str(), Nvox, nWallVoxels, nAllCensVoxels, nSupportVoxels, nWallTrials, nCensTrials, NT, wall_end - tstart);
+
+    //--- Sidecar: the reproducibility record (name contains no ".grid": certificate-reader rule) ---//
+    {
+      std::string sname = dirname + "ScanInfo_" + std::to_string(comp) + "_" + mname + ".txt";
+      FILE* fs = fopen((cwd / sname).c_str(), "w");
+      if(fs != nullptr)
+      {
+        fprintf(fs, "generator = %s (one-shot, NOT MC-sampled)\n", mname_method);
+        fprintf(fs, "method = %s\nX = %zu\nscheme = %s\nseed = %llu (%s)\n", mname_method, X, (scheme == FIBONACCI) ? "fibonacci" : "random", seed, SystemComponents.WidomEnergyGridSeedSet ? "user-set" : "derived from RandomSeed via splitmix64");
+        //label text identical to the .grid header (write_data.h): physics-complete | filtered-observable | unfiltered//
+        if(thetaOn) fprintf(fs, "thresholdK = %.10g (internal %.10g); label = %s\n", theta * K, theta, (theta * K >= 5000.0) ? "physics-complete" : "filtered-observable");
+        else        fprintf(fs, "thresholdK = off; label = unfiltered\n");
+        fprintf(fs, "component = %d (%s), sites = %zu, anchor = site 0 (%s), linear = %s\n", comp, mname.c_str(), M, (type[0] < SystemComponents.PseudoAtoms.Name.size()) ? SystemComponents.PseudoAtoms.Name[type[0]].c_str() : "?", linear ? "yes" : "no");
+        for(size_t a = 0; a < M; a++) fprintf(fs, "site %zu: type %zu (%s) q = %.10g vec = %.10g %.10g %.10g\n", a, type[a], (type[a] < SystemComponents.PseudoAtoms.Name.size()) ? SystemComponents.PseudoAtoms.Name[type[a]].c_str() : "?", q[a], sitevec[a].x, sitevec[a].y, sitevec[a].z);
+        fprintf(fs, "dims = %d %d %d (%zu voxels), cell rows = [%.10g %.10g %.10g] [%.10g %.10g %.10g] [%.10g %.10g %.10g]\n", nx, ny, nz, Nvox, C[0], C[1], C[2], C[3], C[4], C[5], C[6], C[7], C[8]);
+        fprintf(fs, "kvectors = %zu (kmax %d %d %d), alpha = %.10g, Ewald = %s, temperature = %.10g K, beta(internal) = %.10g\n", kpoints, Sims.Box.kmax.x, Sims.Box.kmax.y, Sims.Box.kmax.z, Sims.Box.Alpha, DoFourier ? "on" : "off", SystemComponents.Temperature, Beta);
+        fprintf(fs, "constants: ExclusionIntra+ExclusionAtom = %.10g K, Tail = %.10g K, OverlapCriteria = %.10g K\n", ExclConst * K, TailConst * K, FF.OverlapCriteria * K);
+        fprintf(fs, "self-calibration: %s, reference voxel %zu, residual (kernel - MC path) = %.6f K %s\n", CalibDone ? "done" : "skipped", refVoxel, CalibResidual * K, (CalibDone && std::fabs(CalibResidual * K) > 5.0) ? "HARD WARNING (> 5 K)" : "");
+        if(method == SCAN)
+          fprintf(fs, "pre-check: hard-core rule (a) minR < 0.9 A (point-level skip, always on); no energy-based point-level rule\npoint-level: %zu wall voxels (%zu by hard-core rule alone)\n", nWallVox, nHardCoreVox);
+        if(prefilterOn) fprintf(fs, "Fourier pre-filter: rigorous bound, PhiBound = %.6f K/e, sum|q| over Fourier-cross sites = %.10g e, margin = %.6f K (trial censored without Fourier iff E_vdw+E_real%s - Excl + Tail - margin >= theta); minE pass re-evaluates every pre-filtered trial whose bound lies below the voxel's exact minimum\n",
+                                    PhiBound * K, Qcross, PrefilterMargin * K, (method == SCAN) ? "+anchor recip" : "");
+        else            fprintf(fs, "Fourier pre-filter: not applicable (%s)\n", thetaOn ? "Ewald off" : "threshold off");
+        fprintf(fs, "trials: total %zu, evaluated %zu, wall %zu, above-threshold %zu, Fourier evaluations %zu (minE pass %zu), Fourier pre-filter skips %zu\n", NT, nTrialsEvaluated, nWallTrials, nCensTrials, nFourierEvaluated, nPass2, nPrefilterSkips);
+        fprintf(fs, "voxels: wall (count=0) %zu, all-censored (count=X, W=0) %zu, with support (count>0 and meanW>0 = the certificate's 'all' support) %zu, adsorption-possible (E_W<=0 K among those = the certificate's default 'eads:0' support) %zu\n", nWallVoxels, nAllCensVoxels, nSupportVoxels, nAdsVoxels);
+        fprintf(fs, "global <W> (unthresholded W over every Fourier-evaluated trial, all %zu attempts in the denominator; each pre-filter-skipped trial omits a W <= exp(-beta*theta)) = %.10g; global sum(E*W)/sum(W) = %.5f K\n", NT,
+                SystemComponents.WidomGridGlobalSumW[comp] / (double)NT, (SystemComponents.WidomGridGlobalSumW[comp] > 0.0) ? SystemComponents.WidomGridGlobalSumEW[comp] / SystemComponents.WidomGridGlobalSumW[comp] * K : 0.0);
+        //Error-map summary: Boltzmann-weighted RMS of the per-voxel betaF standard error (Kelvin, WidomGrid_BetaFSE_K) over    //
+        //the certificate's support, defined exactly as widom_certificate.py's support_mask() does with both members = this   //
+        //one. A voxel is DEFINED iff count > 0 AND sum(W) > 0 (the writer prints the placeholders E_W = 0.0 / betaF = 50 for //
+        //an all-censored or underflowed voxel with count = X, sum(W) = 0 -- those are NOT data and are unsupported here and  //
+        //in the certificate alike). Three support rules, three lines:                                                        //
+        //  se_rms_support_K    rule 'all' (selectable): EVERY defined voxel. Walls are removed                               //
+        //                      by construction (count = 0) and theta censors the repulsive shell, so every defined voxel    //
+        //                      (>= 1 sub-theta trial) is physically meaningful and the Boltzmann weight below already       //
+        //                      concentrates the number on the deep wells; no quantile cut.                                  //
+        //  se_rms_deepest20_K  rule 'deepest20' (LEGACY: the MC production-wave rule, kept for continuity with sidecars     //
+        //                      written earlier and with MC-grid certificates): the lowest-E_W 20% of ALL voxels             //
+        //                      with undefined voxels ranked last (stable order, ties by voxel index).                       //
+        //  se_rms_eads0_K      rule 'eads:0' (the certificate's DEFAULT for scan/stratified,                               //
+        //                      refining 'all'): the ENERGY-DEFINED "adsorption-possible" voxels = defined AND E_W <= 0 K.   //
+        //                      E_ads = 0 K is a CERTIFICATION parameter (the certificate's --support eads:K), not a         //
+        //                      generation parameter: theta still decides what this generator censors; the sidecar only     //
+        //                      reports the default cutoff so it can be compared with the pair's dF_K under the same rule.   //
+        //Weight exp(-clip(E_W,-6000,6000)/T) at this system's Temperature (run_widom_pair.py certifies at the same T).       //
+        //Voxels whose SE is undefined (count < 2, X = 1) are dropped and counted. Each line is directly comparable to the   //
+        //replicate-pair dF_K computed with the SAME rule (never across rules) -- the same weighted RMS of a betaF           //
+        //difference: a pair of independent members has dF_K ~ sqrt(2) * this if the sample variance is faithful; a heavy   //
+        //unsampled tail makes this an UNDER-estimate (the pair remains the gate).                                          //
+        {
+          const double Tk = SystemComponents.Temperature;
+          std::vector<size_t> order; order.reserve(Nvox);
+          std::vector<double> ewK(Nvox, 1.0e9); //undefined -> ranked last, like the certificate's nan_to_num(1e9)//
+          for(size_t v = 0; v < Nvox; v++)
+          {
+            order.push_back(v);
+            const size_t cnt  = SystemComponents.WidomGridCounts[comp][v];
+            const double sumW = SystemComponents.WidomGridSumW[comp][v];
+            const double mW   = (cnt > 0) ? sumW / (double)cnt : 0.0; //the writer's meanW (its betaF test is meanW > 0, FTZ host: sumW/count can flush)//
+            if(cnt > 0 && mW > 0.0) ewK[v] = SystemComponents.WidomGridSumEW[comp][v] / sumW * K; //defined: count > 0 && meanW > 0 (= support_mask)//
+          }
+          //one accumulation routine for both rules: `num/den` over the given voxel list, dropping undefined-SE voxels//
+          auto accumulate = [&](const std::vector<size_t>& vox, size_t nTake, double& num, double& den, size_t& nUsed, size_t& nUndef)
+          {
+            num = 0.0; den = 0.0; nUsed = 0; nUndef = 0;
+            for(size_t r = 0; r < nTake && r < vox.size(); r++)
+            {
+              const size_t v = vox[r];
+              if(!(SystemComponents.WidomGridCounts[comp][v] > 0) || !(ewK[v] < 1.0e9)) continue; //not defined -> not support//
+              const double se = WidomGrid_BetaFSE_K(SystemComponents, comp, v, -1.0);
+              if(se < 0.0) { nUndef++; continue; }
+              const double w = std::exp(-std::min(6000.0, std::max(-6000.0, ewK[v])) / Tk);
+              num += w * se * se; den += w; nUsed++;
+            }
+          };
+          double num = 0.0, den = 0.0; size_t nUsed = 0, nUndef = 0;
+          //rule 'all': every defined voxel, in voxel order (order[] is still the identity here)//
+          accumulate(order, Nvox, num, den, nUsed, nUndef);
+          if(den > 0.0) fprintf(fs, "se_rms_support_K = %.6g (rule: all; Boltzmann-weighted RMS of the per-voxel betaF standard error, Kelvin, over ALL non-wall voxels = every voxel with count > 0 and meanW > 0, the certificate's default support for scan/stratified grids: %zu voxels used, %zu with undefined SE; compare with the replicate-pair dF_K under the same rule, expected dF_K ~ sqrt(2) x this when the sample variance is faithful; an unsampled heavy tail makes it an UNDER-estimate)\n", std::sqrt(num / den), nUsed, nUndef);
+          else          fprintf(fs, "se_rms_support_K = nan (rule: all; no non-wall voxel with a defined standard error: %zu support voxels had count < 2)\n", nUndef);
+          //rule 'deepest20' (legacy): lowest-E_W 20% of ALL voxels, undefined ranked last, fixed order (ties by voxel index)//
+          std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b){ return ewK[a] < ewK[b]; });
+          const size_t nSup = (size_t)(0.20 * (double)Nvox);
+          accumulate(order, nSup, num, den, nUsed, nUndef);
+          if(den > 0.0) fprintf(fs, "se_rms_deepest20_K = %.6g (rule: deepest20, LEGACY for continuity with pre-2026-09-24 sidecars and with MC-grid certificates; same RMS over the lowest-E_W 20%% of all voxels, undefined ranked last: %zu voxels used, %zu with undefined SE)\n", std::sqrt(num / den), nUsed, nUndef);
+          else          fprintf(fs, "se_rms_deepest20_K = nan (rule: deepest20; no support voxel with a defined standard error: %zu support voxels had count < 2)\n", nUndef);
+          //rule 'eads:0' (the certificate's default): the defined voxels with E_W <= 0 K, in voxel order (identity order, independent of the sort above)//
+          std::vector<size_t> ads; ads.reserve(nAdsVoxels);
+          for(size_t v = 0; v < Nvox; v++) if(ewK[v] <= 0.0) ads.push_back(v); //ewK is 1e9 on undefined voxels, so this is "defined AND E_W <= 0"//
+          accumulate(ads, ads.size(), num, den, nUsed, nUndef);
+          if(den > 0.0) fprintf(fs, "se_rms_eads0_K = %.6g (rule: eads:0; the certificate's DEFAULT support for scan/stratified grids since 2026-09-24: same RMS over the adsorption-possible voxels = count > 0, meanW > 0 and E_W <= 0 K (E_ads = 0 K is a certification parameter, not a generation parameter; theta governs generation): %zu voxels used, %zu with undefined SE; compare with the replicate-pair dF_K under the same rule)\n", std::sqrt(num / den), nUsed, nUndef);
+          else          fprintf(fs, "se_rms_eads0_K = nan (rule: eads:0; no adsorption-possible voxel with a defined standard error: %zu such voxels had count < 2)\n", nUndef);
+        }
+        fprintf(fs, "wall time = %.5f s (Stage A %.5f s, Stage B %.5f s)\n", wall_end - tstart, tB - tstart, tBend - tB);
+        fprintf(fs, "wall policy: drop-never-cap; wall trials binned as W=0 in the denominator; count=0 means wall/fully-excluded voxel; censored trials keep count=X\n");
+        fclose(fs);
+      }
+    }
+    //--- Optional _WallFraction.cube: fraction of the X trials that hit a wall, per voxel ---//
+    {
+      std::vector<double> wf(Nvox);
+      for(size_t v = 0; v < Nvox; v++) wf[v] = (double)wallCount[v] / (double)X;
+      std::string base = dirname + "WidomEnergyGrid_" + std::to_string(comp) + "_" + mname + "_WallFraction";
+      WidomScan_WriteCube((cwd / (base + ".cube")).string(),
+                          "gRASPA Widom insertion-energy grid (" + std::string(mname_method) + " generator), component " + std::to_string(comp) + " (" + mname + ")",
+                          "fraction of the " + std::to_string(X) + " trials per voxel flagged as wall (overlap); censored trials are NOT walls",
+                          C, nx, ny, nz, wf);
+    }
+
+    cudaFree(d_ids); cudaFree(d_sids); cudaFree(d_vdw); cudaFree(d_real); cudaFree(d_flag); cudaFree(d_anc); cudaFree(d_cross); cudaFree(d_self);
+    cudaFree(P.sitevec); cudaFree(P.proj); cudaFree(P.q); cudaFree(P.type); cudaFree(P.fib);
+  }
+
+  //--- The UNCHANGED writer, fed the same accumulators; then block the MC phase-end write ---//
+  WriteWidomEnergyGrid(SystemComponents, HostBox, systemId);
+  SystemComponents.WidomGridWritten = true;
+  fprintf(OUT, "=============== END OF ONE-SHOT WIDOM ENERGY GRID (%s), total %.5f secs ===============\n\n", mname_method, omp_get_wtime() - tstart_all);
 }

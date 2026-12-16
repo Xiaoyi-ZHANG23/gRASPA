@@ -143,6 +143,8 @@ MoveEnergy Total_VDW_Coulomb_Energy(Simulations& Sim, Components& SystemComponen
 // Precomputed framework energy grid (RASPA2 MakeGrid parity)  //
 /////////////////////////////////////////////////////////////////
 void Compute_EnergyGrid(Variables& Vars, size_t systemId);
+//One-shot (non-MC) Widom energy-grid generator: WidomEnergyGridMethod scan | stratified (never entered under mc)//
+void Compute_WidomScanGrid(Variables& Vars, size_t systemId);
 
 //////////////////////
 // Tail Corrections //

@@ -337,6 +337,9 @@ Variables Initialize(void) //for pybind
     //device and no adsorbate has been created yet, so the grid is the pure framework field.//
     if(Vars.SystemComponents[a].ComputeEnergyGrid)
       Compute_EnergyGrid(Vars, a);
+    //=== One-shot scan/stratified Widom energy grid (same framework-only, FrameworkEik-fresh state; never under method mc) ===//
+    if(Vars.SystemComponents[a].ComputeWidomEnergyGrid && Vars.SystemComponents[a].WidomEnergyGridMethod != MC)
+      Compute_WidomScanGrid(Vars, a);
     //////////////////////////////////////////////////////////
     // CREATE MOLECULES IN THE BOX BEFORE SIMULAITON STARTS //
     //////////////////////////////////////////////////////////

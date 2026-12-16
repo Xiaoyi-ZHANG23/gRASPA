@@ -632,6 +632,90 @@ static inline void Write_TMMC(size_t Cycle, Components& SystemComponents, size_t
 //  multi-trial CBMC sample has no single defined position.                   //
 //============================================================================//
 
+//Voxel-center map shared by WriteWidomEnergyGrid and the scan/stratified one-shot generator in       //
+//VDW_Coulomb.cu (factored out of the writer so scan lattice rows coincide 1:1 with MC-mode .grid     //
+//rows: identical expressions, identical evaluation order). Full Cell matrix, never the diagonal      //
+//BoxLength shortcut (triclinic trap).                                                                //
+static inline __host__ __device__ double3 WidomGrid_VoxelCenter(const double* C, int nx, int ny, int nz, int ix, int iy, int iz)
+{
+  const double fx = (ix + 0.5) / nx, fy = (iy + 0.5) / ny, fz = (iz + 0.5) / nz;
+  const double px = C[0]*fx + C[3]*fy + C[6]*fz;
+  const double py = C[1]*fx + C[4]*fy + C[7]*fz;
+  const double pz = C[2]*fx + C[5]*fy + C[8]*fz;
+  return {px, py, pz};
+}
+
+//Lazily allocate the Widom-grid accumulators (adsorbate components only get voxel arrays).           //
+//Factored out of Accumulate_WidomEnergyGrid so the scan/stratified one-shot generator can reuse the  //
+//exact same accumulators without going through the MC accumulation path. No behavior change for MC.  //
+static inline void Allocate_WidomGridArrays(Components& SystemComponents)
+{
+  const int nx = SystemComponents.WidomEnergyGridPoints.x;
+  const int ny = SystemComponents.WidomEnergyGridPoints.y;
+  const int nz = SystemComponents.WidomEnergyGridPoints.z;
+  const size_t Nvoxel = (size_t)nx * (size_t)ny * (size_t)nz;
+  const size_t NComp  = (size_t)SystemComponents.NComponents.x;
+  if(SystemComponents.WidomGridCounts.size() != NComp)
+  {
+    SystemComponents.WidomGridSumW.assign(NComp, std::vector<double>());
+    SystemComponents.WidomGridSumEW.assign(NComp, std::vector<double>());
+    SystemComponents.WidomGridSumEwaldW.assign(NComp, std::vector<double>());
+    SystemComponents.WidomGridMinE.assign(NComp, std::vector<double>());
+    SystemComponents.WidomGridCounts.assign(NComp, std::vector<size_t>());
+    SystemComponents.WidomGridTotalSamples.assign(NComp, 0);
+    SystemComponents.WidomGridFailedSamples.assign(NComp, 0);
+    SystemComponents.WidomGridGlobalSumW.assign(NComp, 0.0);
+    SystemComponents.WidomGridGlobalSumEW.assign(NComp, 0.0);
+    SystemComponents.WidomGridAboveThreshold.assign(NComp, 0);
+    SystemComponents.WidomGridSchemeUsed.assign(NComp, SystemComponents.WidomEnergyGridOrientationScheme);
+    SystemComponents.WidomGridRawFiles.assign(NComp, nullptr);
+    //sum(W^2) accumulator for the per-voxel error map: scan/stratified ONLY. Under mc it is never allocated, so nothing//
+    //downstream (writer, sidecar) can emit the _BetaFSE.cube and the mc file set stays byte-identical (V0 gate).        //
+    if(SystemComponents.WidomEnergyGridMethod != MC)
+    {
+      SystemComponents.WidomGridSumW2Scaled.assign(NComp, std::vector<double>());
+      SystemComponents.WidomGridMaxW.assign(NComp, std::vector<double>());
+    }
+    for(int c = SystemComponents.NComponents.y; c < SystemComponents.NComponents.x; c++)
+    {
+      SystemComponents.WidomGridSumW[c].assign(Nvoxel, 0.0);
+      SystemComponents.WidomGridSumEW[c].assign(Nvoxel, 0.0);
+      SystemComponents.WidomGridSumEwaldW[c].assign(Nvoxel, 0.0);
+      SystemComponents.WidomGridMinE[c].assign(Nvoxel, 1.0e30);
+      SystemComponents.WidomGridCounts[c].assign(Nvoxel, 0);
+      if(SystemComponents.WidomEnergyGridMethod != MC)
+      {
+        SystemComponents.WidomGridSumW2Scaled[c].assign(Nvoxel, 0.0);
+        SystemComponents.WidomGridMaxW[c].assign(Nvoxel, 0.0);
+      }
+    }
+  }
+}
+
+//Per-voxel standard error of betaF in KELVIN for the scan/stratified generators (the error map; never called under mc,   //
+//whose accumulators are empty). ONE definition shared by the _BetaFSE.cube writer and the sidecar's se_rms_support_K:     //
+//  N = count (= X: wall and censored trials are in it with W = 0),  m = sum(W)/N,                                         //
+//  s2 = (sum(W^2)/N - m^2) * N/(N-1)   (unbiased sample variance of W; clamped at 0 against fp cancellation),             //
+//  SE_W = sqrt(s2/N),  SE_betaF = SE_W/m  (delta method on betaF = -ln m),  SE_K = T * SE_betaF   (T = simulation temperature, K).//
+//Evaluated in units of the voxel's largest kept W (w = W/MaxW, so sum(w^2) in [1,N] and mu = m/MaxW in (0,1]): the ratio  //
+//SE_W/m = sqrt(((sum(w^2)/N - mu^2) N/(N-1))/N)/mu is identical algebraically and immune to the W^2 underflow that hits    //
+//the raw second moment below W ~ 1e-154 (betaF > 354) on this FTZ host build.                                             //
+//Returns `sentinel` for count < 2 (variance undefined; incl. count = 0 walls) or m <= 0 (betaF itself is the 50 sentinel). //
+static inline double WidomGrid_BetaFSE_K(const Components& SystemComponents, int comp, size_t v, double sentinel)
+{
+  const size_t N = SystemComponents.WidomGridCounts[comp][v];
+  if(N < 2) return sentinel;
+  const double sumW = SystemComponents.WidomGridSumW[comp][v];
+  const double m    = sumW / (double)N;
+  const double Wmax = SystemComponents.WidomGridMaxW[comp][v];
+  if(!(m > 0.0) || !(Wmax > 0.0)) return sentinel;
+  const double dN = (double)N;
+  const double mu = m / Wmax;                                          //in (0, 1]//
+  double s2s = (SystemComponents.WidomGridSumW2Scaled[comp][v] / dN - mu * mu) * dN / (dN - 1.0); //s2 / Wmax^2//
+  if(s2s < 0.0) s2s = 0.0;
+  return SystemComponents.Temperature * (std::sqrt(s2s / dN) / mu);   //T * SE_W / m//
+}
+
 //Record ONE production Widom sample. For successful constructions, pos = selected//
 //trial's first bead (Cartesian, device-fetched by the caller) and InvCell = the  //
 //current device InverseCell (9 doubles, row-major); both ignored on failure.     //
@@ -645,27 +729,7 @@ static inline void Accumulate_WidomEnergyGrid(Components& SystemComponents, bool
   const size_t NComp  = (size_t)SystemComponents.NComponents.x;
 
   //Lazily allocate accumulators (adsorbate components only get voxel arrays)//
-  if(SystemComponents.WidomGridCounts.size() != NComp)
-  {
-    SystemComponents.WidomGridSumW.assign(NComp, std::vector<double>());
-    SystemComponents.WidomGridSumEW.assign(NComp, std::vector<double>());
-    SystemComponents.WidomGridSumEwaldW.assign(NComp, std::vector<double>());
-    SystemComponents.WidomGridMinE.assign(NComp, std::vector<double>());
-    SystemComponents.WidomGridCounts.assign(NComp, std::vector<size_t>());
-    SystemComponents.WidomGridTotalSamples.assign(NComp, 0);
-    SystemComponents.WidomGridFailedSamples.assign(NComp, 0);
-    SystemComponents.WidomGridGlobalSumW.assign(NComp, 0.0);
-    SystemComponents.WidomGridGlobalSumEW.assign(NComp, 0.0);
-    SystemComponents.WidomGridRawFiles.assign(NComp, nullptr);
-    for(int c = SystemComponents.NComponents.y; c < SystemComponents.NComponents.x; c++)
-    {
-      SystemComponents.WidomGridSumW[c].assign(Nvoxel, 0.0);
-      SystemComponents.WidomGridSumEW[c].assign(Nvoxel, 0.0);
-      SystemComponents.WidomGridSumEwaldW[c].assign(Nvoxel, 0.0);
-      SystemComponents.WidomGridMinE[c].assign(Nvoxel, 1.0e30);
-      SystemComponents.WidomGridCounts[c].assign(Nvoxel, 0);
-    }
-  }
+  Allocate_WidomGridArrays(SystemComponents);
   if(comp >= NComp || SystemComponents.WidomGridSumW[comp].size() != Nvoxel) return;
 
   //Global sums: every attempt counts (failed ones as W=0), mirroring RecordRosen//
@@ -757,15 +821,33 @@ static inline void WriteWidomEnergyGrid(Components& SystemComponents, Boxsize& H
       fprintf(fgrid, "# Widom insertion-energy grid, component %d (%s), %zu samples (%zu failed, unbinned)\n",
               comp, mname.c_str(), SystemComponents.WidomGridTotalSamples[comp], SystemComponents.WidomGridFailedSamples[comp]);
       fprintf(fgrid, "# x[A] y[A] z[A] count meanW betaF(-ln meanW) E_W[K] E_ewald_W[K] minE[K]   (E_W = sum(E*W)/sum(W); empty voxels: count=0, other columns '?')\n");
+      //Additive '#' metadata for the one-shot scan/stratified generator ONLY (mc grids stay byte-identical; certificate readers skip '#')//
+      if(SystemComponents.WidomEnergyGridMethod != MC)
+      {
+        const bool   scan    = (SystemComponents.WidomEnergyGridMethod == SCAN);
+        const size_t Xeff    = (scan && comp < (int)SystemComponents.Moleculesize.size() && SystemComponents.Moleculesize[comp] == 1) ? 1 : SystemComponents.WidomEnergyGridTrials;
+        const double thetaK  = SystemComponents.WidomEnergyGridThreshold * K;
+        const bool   thetaOn = SystemComponents.WidomEnergyGridThreshold < 1.0e29;
+        char thetaStr[64];
+        if(thetaOn) snprintf(thetaStr, sizeof(thetaStr), "%.10g", thetaK); else snprintf(thetaStr, sizeof(thetaStr), "off");
+        //scheme actually used for THIS component (the driver forces random for a non-linear species without touching the global field)//
+        const int schemeUsed = (comp < (int)SystemComponents.WidomGridSchemeUsed.size()) ? SystemComponents.WidomGridSchemeUsed[comp] : SystemComponents.WidomEnergyGridOrientationScheme;
+        fprintf(fgrid, "# generator=%s method=%s X=%zu scheme=%s seed=%llu thresholdK=%s label=%s (one-shot, NOT MC-sampled; never mix with mc or with the other method in one certificate pair / FNO set)\n",
+                scan ? "scan" : "stratified", scan ? "scan" : "stratified", Xeff,
+                (schemeUsed == FIBONACCI) ? "fibonacci" : "random",
+                SystemComponents.WidomEnergyGridSeed, thetaStr,
+                thetaOn ? ((thetaK >= 5000.0) ? "physics-complete" : "filtered-observable") : "unfiltered");
+        fprintf(fgrid, "# wall trials are binned as W=0 in the denominator; 'unbinned' above applies to mc generator only\n");
+        fprintf(fgrid, "# count semantics (scan/stratified): count=0 means wall/fully-excluded voxel (zero non-wall trials); count=X otherwise, threshold-censored trials included with W=0 (%zu above-threshold trials); minE = min over all non-wall trials (threshold-independent)\n",
+                (comp < (int)SystemComponents.WidomGridAboveThreshold.size()) ? SystemComponents.WidomGridAboveThreshold[comp] : (size_t)0);
+      }
       for(int ix = 0; ix < nx; ix++)
         for(int iy = 0; iy < ny; iy++)
           for(int iz = 0; iz < nz; iz++)
           {
             const size_t v = (size_t)ix*(size_t)ny*(size_t)nz + (size_t)iy*(size_t)nz + (size_t)iz;
-            const double fx = (ix + 0.5) / nx, fy = (iy + 0.5) / ny, fz = (iz + 0.5) / nz;
-            const double px = C[0]*fx + C[3]*fy + C[6]*fz;
-            const double py = C[1]*fx + C[4]*fy + C[7]*fz;
-            const double pz = C[2]*fx + C[5]*fy + C[8]*fz;
+            const double3 pc = WidomGrid_VoxelCenter(C, nx, ny, nz, ix, iy, iz); //the shared helper (same expressions the scan generator uses)//
+            const double px = pc.x, py = pc.y, pz = pc.z;
             const size_t n = SystemComponents.WidomGridCounts[comp][v];
             if(n == 0)
             { fprintf(fgrid, "%g %g %g 0 ? ? ? ? ?\n", px, py, pz); continue; }
@@ -826,6 +908,40 @@ static inline void WriteWidomEnergyGrid(Components& SystemComponents, Boxsize& H
       f.close();
     }
 
+    //---- fourth cube, scan/stratified generators ONLY: per-voxel standard error of betaF in Kelvin (the error map) ----//
+    //Same triclinic geometry/layout code as the cubes above; name carries no ".grid" (certificate-reader rule).       //
+    //Under mc WidomGridSumW2 is never allocated, so this block is skipped and the mc file set is byte-identical.       //
+    const bool haveSE = (SystemComponents.WidomEnergyGridMethod != MC) && (comp < (int)SystemComponents.WidomGridSumW2Scaled.size())
+                        && (SystemComponents.WidomGridSumW2Scaled[comp].size() == Nvoxel) && (comp < (int)SystemComponents.WidomGridMaxW.size())
+                        && (SystemComponents.WidomGridMaxW[comp].size() == Nvoxel);
+    if(haveSE)
+    {
+      std::ofstream f(cwd / (base + "_BetaFSE.cube"), std::ios::out);
+      f << "gRASPA Widom insertion-energy grid, component " << comp << " (" << mname << ")\n";
+      f << "standard error of betaF in Kelvin: SE_K = T*sqrt(s2/N)/m, m = sum(W)/N, s2 = (sum(W^2)/N - m^2)*N/(N-1), N = count (walls/censored as W=0; evaluated in units of the voxel's max W, no underflow); "
+        << SystemComponents.WidomGridTotalSamples[comp] << " samples; sentinel (the BetaF-sentinel voxels, i.e. count=0 or m<=0, plus every voxel with count<2, e.g. all of them for a monatomic scan at X=1) = " << EMPTY_E_K << "\n";
+      f << std::fixed << std::setprecision(6);
+      f << "    1    0.000000    0.000000    0.000000\n";
+      f << std::scientific << std::setprecision(6);
+      f << nx << " " << (C[0]/nx)*ANG_TO_BOHR << " " << (C[1]/nx)*ANG_TO_BOHR << " " << (C[2]/nx)*ANG_TO_BOHR << "\n";
+      f << ny << " " << (C[3]/ny)*ANG_TO_BOHR << " " << (C[4]/ny)*ANG_TO_BOHR << " " << (C[5]/ny)*ANG_TO_BOHR << "\n";
+      f << nz << " " << (C[6]/nz)*ANG_TO_BOHR << " " << (C[7]/nz)*ANG_TO_BOHR << " " << (C[8]/nz)*ANG_TO_BOHR << "\n";
+      f << "    1    1.000000    0.000000    0.000000    0.000000\n";
+      for(int ix = 0; ix < nx; ix++)
+        for(int iy = 0; iy < ny; iy++)
+        {
+          int col = 0;
+          for(int iz = 0; iz < nz; iz++)
+          {
+            const size_t v = (size_t)ix*(size_t)ny*(size_t)nz + (size_t)iy*(size_t)nz + (size_t)iz;
+            f << " " << std::setw(13) << WidomGrid_BetaFSE_K(SystemComponents, comp, v, EMPTY_E_K);
+            if(++col % 6 == 0) { f << "\n"; }
+          }
+          if(col % 6 != 0) f << "\n";
+        }
+      f.close();
+    }
+
     //---- close raw dump + global cross-check line (must match printed Widom statistics) ----//
     if(comp < (int)SystemComponents.WidomGridRawFiles.size() && SystemComponents.WidomGridRawFiles[comp] != nullptr)
     { fclose(SystemComponents.WidomGridRawFiles[comp]); SystemComponents.WidomGridRawFiles[comp] = nullptr; }
@@ -837,5 +953,13 @@ static inline void WriteWidomEnergyGrid(Components& SystemComponents, Boxsize& H
             (nTot > 0) ? globW / (double)nTot : 0.0,
             (globW > 0.0) ? SystemComponents.WidomGridGlobalSumEW[comp] / globW * K : 0.0,
             base.c_str());
+    //Additive line for the one-shot scan/stratified generator ONLY (mc output stays byte-identical)//
+    if(SystemComponents.WidomEnergyGridMethod != MC)
+      fprintf(SystemComponents.OUTPUT,
+              "  (%s generator) wall trials: %zu (binned as W=0 in the denominator), above-threshold trials: %zu (W=0, in the denominator); global <W> above is UNTHRESHOLDED over all %zu attempts (every Fourier-evaluated trial's W; a trial censored by the rigorous pre-filter omits a W <= exp(-beta*theta))%s\n",
+              (SystemComponents.WidomEnergyGridMethod == SCAN) ? "scan" : "stratified",
+              SystemComponents.WidomGridFailedSamples[comp],
+              (comp < (int)SystemComponents.WidomGridAboveThreshold.size()) ? SystemComponents.WidomGridAboveThreshold[comp] : (size_t)0,
+              nTot, haveSE ? "; also wrote _BetaFSE.cube (per-voxel standard error of betaF, Kelvin)" : "");
   }
 }
